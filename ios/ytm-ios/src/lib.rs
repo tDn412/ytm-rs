@@ -355,7 +355,11 @@ fn dlog(msg: &str) {
 
 /// Whether googlevideo refuses this file past its first MiB (a YouTube experiment on
 /// some networks): the file then can't be played or saved whole, but HLS can.
-async fn cut_off(http: &reqwest::Client, url: &str, ua: &str, size: u64) -> bool {
+pub async fn cut_off(http: &reqwest::Client, url: &str, ua: &str, size: u64) -> bool {
+    // Test hook: pretend this network cuts files off, to exercise the HLS path.
+    if std::env::var_os("YTM_FORCE_HLS").is_some() {
+        return true;
+    }
     if size <= 1 << 20 {
         return false;
     }
@@ -617,96 +621,4 @@ pub extern "C" fn ytm_sign_out() -> *mut c_char {
         Ok(true)
     })();
     to_c_json(res)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    /// A server that answers a range starting at 1 MiB with `past_1mib`, any other with 206.
-    async fn serve(past_1mib: &'static str) -> String {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            loop {
-                let Ok((mut s, _)) = listener.accept().await else { return };
-                tokio::spawn(async move {
-                    let mut buf = vec![0u8; 4096];
-                    let n = s.read(&mut buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]).to_lowercase();
-                    let reply = if req.contains("bytes=1048576-") { past_1mib } else { "HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\n\r\nok" };
-                    let _ = s.write_all(reply.as_bytes()).await;
-                });
-            }
-        });
-        format!("http://{addr}/file")
-    }
-
-    #[tokio::test]
-    async fn cut_off_detects_a_403_past_1_mib() {
-        let url = serve("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n").await;
-        let http = reqwest::Client::new();
-        assert!(cut_off(&http, &url, "test", 3_000_000).await);
-    }
-
-    #[tokio::test]
-    async fn cut_off_is_false_when_the_range_is_served() {
-        let url = serve("HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\n\r\nok").await;
-        let http = reqwest::Client::new();
-        assert!(!cut_off(&http, &url, "test", 3_000_000).await);
-    }
-
-    #[tokio::test]
-    async fn cut_off_skips_files_under_1_mib() {
-        // Nothing listens here: a file this small is never probed.
-        let http = reqwest::Client::new();
-        assert!(!cut_off(&http, "http://127.0.0.1:1/none", "test", 500_000).await);
-    }
-
-    #[test]
-    fn cards_map_to_browse_or_video_ids() {
-        let card = |target| model::Card { title: "t".into(), subtitle: "s".into(), thumbs: Vec::new(), target, round: false, links: Vec::new() };
-        let pl = map_card(&card(model::Target::Playlist("PL123".into())));
-        assert_eq!(pl.browse_id.as_deref(), Some("PL123"));
-        assert!(pl.video_id.is_none());
-        let al = map_card(&card(model::Target::Album("MPREb_x".into())));
-        assert_eq!(al.browse_id.as_deref(), Some("MPREb_x"));
-    }
-
-    /// A real visionOS player response for a public song: the file plays from its start and
-    /// past 1 MiB with the User-Agent the app sends, and the HLS fallback gives a playlist.
-    /// Needs the network: YouTube may answer differently from some networks.
-    #[tokio::test]
-    async fn live_song_streams_play() {
-        let http = proxy::http();
-        let id = "dQw4w9WgXcQ";
-        let s = innertube::audio_stream(&http, id, "", innertube::Want::Aac).await.expect("visionOS stream");
-        assert!(s.size > 1 << 20, "song should be over 1 MiB, got {}", s.size);
-        for range in ["bytes=0-1023", "bytes=1048576-1049599"] {
-            let r = http.get(&s.url).header("User-Agent", innertube::UA).header("Range", range).send().await.unwrap();
-            assert_eq!(r.status().as_u16(), 206, "{range}");
-        }
-        assert!(!cut_off(&http, &s.url, innertube::UA, s.size).await, "file should not be cut off here");
-
-        let h = innertube::hls_audio(&http, id, "").await.expect("HLS stream");
-        assert!(!h.segments.is_empty());
-        let playlist = http.get(&h.playlist_url).header("User-Agent", innertube::UA).send().await.unwrap().text().await.unwrap();
-        assert!(playlist.starts_with("#EXTM3U"), "AVPlayer needs a real playlist: {}", &playlist[..playlist.len().min(80)]);
-        let seg = http.get(&h.segments[0].1).header("User-Agent", innertube::UA).send().await.unwrap();
-        assert!(seg.status().is_success(), "first segment: {}", seg.status());
-    }
-
-    /// The whole download path: the file is fetched and is a real MP4 (`ftyp` box).
-    #[tokio::test]
-    async fn live_song_downloads_whole() {
-        let http = proxy::http();
-        let s = innertube::audio_stream(&http, "dQw4w9WgXcQ", "", innertube::Want::Aac).await.expect("visionOS stream");
-        let shared = stream::Shared::new(s.size, s.duration_ms, s.loudness_db, false, false);
-        stream::download(http.clone(), stream::Media::File(s.url), innertube::UA.to_owned(), shared.clone(), None).await;
-        assert!(shared.error().is_none(), "download error: {}", shared.error().map(|e| e.to_string()).unwrap_or_default());
-        let bytes = shared.bytes().expect("complete download");
-        assert_eq!(bytes.len() as u64, s.size);
-        assert_eq!(&bytes[4..8], b"ftyp", "not an MP4 file");
-    }
 }

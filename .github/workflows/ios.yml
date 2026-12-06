@@ -31,7 +31,7 @@ jobs:
           "$d/logic"
 
       - name: Test Rust core (host)
-        run: cargo test --manifest-path ios/ytm-ios/Cargo.toml -- --test-threads=1
+        run: cargo test --manifest-path ios/ytm-ios/Cargo.toml --tests -- --test-threads=1 --nocapture
 
       - name: Build ytm-ios staticlib
         run: cargo build --manifest-path ios/ytm-ios/Cargo.toml --release --target aarch64-apple-ios
