@@ -43,3 +43,17 @@ pub fn http_client() -> reqwest::blocking::Client {
         .build()
         .unwrap()
 }
+
+/// A data directory that outlives the test process, so a second process can find what
+/// the first saved: what an app restart or an update installed over the old one sees.
+pub fn init_persistent() {
+    INIT.call_once(|| {
+        let base = std::env::temp_dir().join("ytm-ios-persist");
+        let (data, dl) = (base.join("data"), base.join("downloads"));
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&dl).unwrap();
+        let (d, l) = (CString::new(data.to_str().unwrap()).unwrap(), CString::new(dl.to_str().unwrap()).unwrap());
+        let r = take(ytm_ios::ytm_init(d.as_ptr(), l.as_ptr()));
+        assert_eq!(r["ok"], true, "init: {r}");
+    });
+}
