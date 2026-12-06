@@ -19,6 +19,7 @@ pub fn parse(text: &str) -> Option<Link> {
 }
 
 /// The first link pasted among `events`.
+#[cfg(not(target_os = "ios"))]
 pub fn pasted(events: &[egui::Event]) -> Option<Link> {
     events.iter().find_map(|e| if let egui::Event::Paste(text) = e { parse(text) } else { None })
 }

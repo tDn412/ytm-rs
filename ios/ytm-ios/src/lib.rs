@@ -26,6 +26,13 @@ pub fn unix_secs() -> u64 {
 }
 
 mod backend;
+mod video;
+
+mod i18n {
+    pub fn content_language_name(_code: &str) -> &'static str {
+        "English"
+    }
+}
 
 mod deeplink {
     pub fn parse(_word: &str) -> Option<String> {
