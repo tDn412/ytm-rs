@@ -754,14 +754,11 @@ struct NowPlayingView: View {
 
     /// The line being sung: the last one that has started. Nil for lyrics without timing.
     private func activeIndex(in lyr: YtmLyrics) -> Int? {
-        guard lyr.synced else { return nil }
-        let nowMs = UInt64(max(player.currentTime, 0) * 1000)
-        var found: Int?
-        for (i, line) in lyr.lines.enumerated() {
-            guard let start = line.start_ms else { continue }
-            if start <= nowMs { found = i } else { break }
-        }
-        return found
+        PlayerLogic.activeIndex(
+            starts: lyr.lines.map(\.start_ms),
+            synced: lyr.synced,
+            nowMs: UInt64(max(player.currentTime, 0) * 1000)
+        )
     }
 
     private func formatTime(_ sec: Double) -> String {

@@ -21,6 +21,15 @@ jobs:
         with:
           workspaces: ios/ytm-ios
 
+      - name: Test Swift player logic
+        run: |
+          mkdir -p "$RUNNER_TEMP/swifttest"
+          swiftc -parse-as-library -o "$RUNNER_TEMP/swifttest/logic" ios/YtmApp/Sources/PlayerLogic.swift ios/YtmApp/Tests/PlayerLogicTests.swift 2>&1 ||           swiftc -o "$RUNNER_TEMP/swifttest/logic" ios/YtmApp/Sources/PlayerLogic.swift ios/YtmApp/Tests/PlayerLogicTests.swift
+          "$RUNNER_TEMP/swifttest/logic"
+
+      - name: Test Rust core (host)
+        run: cargo test --manifest-path ios/ytm-ios/Cargo.toml -- --test-threads=1
+
       - name: Build ytm-ios staticlib
         run: cargo build --manifest-path ios/ytm-ios/Cargo.toml --release --target aarch64-apple-ios
 

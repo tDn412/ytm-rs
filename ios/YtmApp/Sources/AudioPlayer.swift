@@ -64,7 +64,7 @@ final class AudioPlayer: ObservableObject {
     func play(track: YtmTrack, in list: [YtmTrack]? = nil) {
         orderedQueue = list ?? [track]
         if isShuffling {
-            queue = shuffled(orderedQueue, first: track)
+            queue = PlayerLogic.shuffled(orderedQueue, first: track)
             currentIndex = 0
         } else {
             queue = orderedQueue
@@ -84,16 +84,12 @@ final class AudioPlayer: ObservableObject {
         isShuffling.toggle()
         guard let current = currentTrack, !orderedQueue.isEmpty else { return }
         if isShuffling {
-            queue = shuffled(orderedQueue, first: current)
+            queue = PlayerLogic.shuffled(orderedQueue, first: current)
             currentIndex = 0
         } else {
             queue = orderedQueue
             currentIndex = queue.firstIndex(where: { $0.id == current.id }) ?? 0
         }
-    }
-
-    private func shuffled(_ list: [YtmTrack], first: YtmTrack) -> [YtmTrack] {
-        [first] + list.filter { $0.id != first.id }.shuffled()
     }
 
     private func loadAndPlay(_ track: YtmTrack) {
@@ -199,8 +195,8 @@ final class AudioPlayer: ObservableObject {
 
     func next() {
         guard !queue.isEmpty else { return }
-        if currentIndex + 1 < queue.count {
-            currentIndex += 1
+        if let n = PlayerLogic.nextIndex(after: currentIndex, count: queue.count) {
+            currentIndex = n
             loadAndPlay(queue[currentIndex])
         } else {
             pause()
