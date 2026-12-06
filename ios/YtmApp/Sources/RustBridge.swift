@@ -86,6 +86,11 @@ struct YtmLyrics: Codable {
     let lines: [YtmLyricsLine]
 }
 
+struct YtmLibrary: Codable {
+    let playlists: [YtmCard]
+    let albums: [YtmCard]
+}
+
 private struct RustResp<T: Decodable>: Decodable {
     let ok: Bool
     let data: T?
@@ -147,6 +152,13 @@ final class RustBridge {
         try ensureInit()
         return try await Task.detached(priority: .userInitiated) {
             try self.call { ytm_search(query) }
+        }.value
+    }
+
+    func library() async throws -> YtmLibrary {
+        try ensureInit()
+        return try await Task.detached(priority: .userInitiated) {
+            try self.call { ytm_library() }
         }.value
     }
 

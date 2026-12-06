@@ -36,6 +36,33 @@ final class AppState: ObservableObject {
         }
     }
 
+    @Published var batchProgress: String?
+
+    /// Downloads every song in `tracks` that isn't saved yet, one after another.
+    func downloadAll(_ tracks: [YtmTrack]) {
+        guard batchProgress == nil else { return }
+        let todo = tracks.filter { !downloadedIds.contains($0.id) }
+        guard !todo.isEmpty else { return }
+        Task {
+            var failed = 0
+            for (i, track) in todo.enumerated() {
+                batchProgress = "Downloading \(i + 1)/\(todo.count)"
+                downloadingIds.insert(track.id)
+                do {
+                    _ = try await RustBridge.shared.downloadSong(track)
+                    refreshDownloads()
+                } catch {
+                    failed += 1
+                }
+                downloadingIds.remove(track.id)
+            }
+            batchProgress = nil
+            if failed > 0 {
+                AudioPlayer.shared.errorMessage = "\(failed) of \(todo.count) downloads failed"
+            }
+        }
+    }
+
     func deleteDownload(videoId: String) {
         Task {
             try? await RustBridge.shared.deleteDownload(videoId: videoId)
@@ -58,6 +85,9 @@ struct ContentView: View {
 
                 SearchView()
                     .tabItem { Label("Search", systemImage: "magnifyingglass") }
+
+                LibraryView(showLogin: $showLogin)
+                    .tabItem { Label("Library", systemImage: "music.note.list") }
 
                 OfflineView()
                     .tabItem { Label("Offline", systemImage: "arrow.down.circle.fill") }
@@ -272,11 +302,106 @@ struct OfflineView: View {
     }
 }
 
+struct LibraryView: View {
+    @EnvironmentObject var appState: AppState
+    @Binding var showLogin: Bool
+    @State private var library: YtmLibrary?
+    @State private var loading = false
+    @State private var error: String?
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if !appState.signedIn {
+                    VStack(spacing: 12) {
+                        Text("Sign in to see your liked songs and playlists")
+                            .foregroundStyle(.secondary)
+                        Button("Sign In") { showLogin = true }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.red)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 24)
+                } else {
+                    NavigationLink {
+                        CollectionView(browseId: "LM").environmentObject(appState)
+                    } label: {
+                        Label("Liked songs", systemImage: "heart.fill")
+                    }
+                    if let err = error {
+                        Text(err).font(.caption).foregroundStyle(.red)
+                        Button("Retry") { load() }
+                    }
+                    if let lib = library {
+                        if !lib.playlists.isEmpty {
+                            Section("Playlists") {
+                                ForEach(lib.playlists) { card in cardLink(card) }
+                            }
+                        }
+                        if !lib.albums.isEmpty {
+                            Section("Albums") {
+                                ForEach(lib.albums) { card in cardLink(card) }
+                            }
+                        }
+                    } else if loading {
+                        ProgressView()
+                    }
+                }
+            }
+            .navigationTitle("Library")
+            .onAppear { if appState.signedIn && library == nil { load() } }
+            .onChange(of: appState.signedIn) { _, now in
+                library = nil
+                if now { load() }
+            }
+            .refreshable { load() }
+            .safeAreaInset(edge: .bottom) { Color.clear.frame(height: 64) }
+        }
+    }
+
+    @ViewBuilder
+    private func cardLink(_ card: YtmCard) -> some View {
+        if let id = card.browse_id {
+            NavigationLink {
+                CollectionView(browseId: id).environmentObject(appState)
+            } label: {
+                HStack(spacing: 12) {
+                    AsyncImage(url: card.thumb_url.flatMap(URL.init(string:))) { img in
+                        img.resizable().scaledToFill()
+                    } placeholder: {
+                        Color.gray.opacity(0.25)
+                    }
+                    .frame(width: 48, height: 48)
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(card.title).lineLimit(1)
+                        Text(card.subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                }
+            }
+        }
+    }
+
+    private func load() {
+        loading = true
+        error = nil
+        Task {
+            do {
+                library = try await RustBridge.shared.library()
+            } catch {
+                self.error = error.localizedDescription
+            }
+            loading = false
+        }
+    }
+}
+
 struct CollectionView: View {
     @EnvironmentObject var appState: AppState
     let browseId: String
     @State private var collection: YtmCollection?
     @State private var loading = true
+    @State private var loadError: String?
 
     var body: some View {
         List {
@@ -295,20 +420,46 @@ struct CollectionView: View {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(col.title).font(.headline)
                             Text(col.subtitle).font(.subheadline).foregroundStyle(.secondary)
-                            if let first = col.tracks.first {
-                                Button("Play All") {
-                                    AudioPlayer.shared.play(track: first, in: col.tracks)
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .tint(.red)
-                                .padding(.top, 4)
+                        }
+                    }
+                    if let first = col.tracks.first {
+                        HStack(spacing: 10) {
+                            Button {
+                                AudioPlayer.shared.isShuffling = false
+                                AudioPlayer.shared.play(track: first, in: col.tracks)
+                            } label: {
+                                Label("Play", systemImage: "play.fill").frame(maxWidth: .infinity)
                             }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.red)
+
+                            Button {
+                                AudioPlayer.shared.playShuffled(col.tracks)
+                            } label: {
+                                Label("Shuffle", systemImage: "shuffle").frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(.red)
+
+                            Button {
+                                appState.downloadAll(col.tracks)
+                            } label: {
+                                if let p = appState.batchProgress {
+                                    Text(p).font(.caption)
+                                } else {
+                                    Label("Save all", systemImage: "arrow.down.circle")
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(appState.batchProgress != nil)
                         }
                     }
                 }
                 ForEach(col.tracks) { track in
                     TrackRow(track: track, queue: col.tracks)
                 }
+            } else if let err = loadError {
+                Text(err).font(.caption).foregroundStyle(.red)
             } else if loading {
                 ProgressView()
             }
@@ -317,7 +468,11 @@ struct CollectionView: View {
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             Task {
-                collection = try? await RustBridge.shared.collection(browseId: browseId)
+                do {
+                    collection = try await RustBridge.shared.collection(browseId: browseId)
+                } catch {
+                    loadError = error.localizedDescription
+                }
                 loading = false
             }
         }
@@ -443,6 +598,15 @@ struct MiniPlayerBar: View {
             }
 
             Button {
+                player.previous()
+            } label: {
+                Image(systemName: "backward.fill")
+                    .font(.body)
+                    .padding(6)
+            }
+            .buttonStyle(.plain)
+
+            Button {
                 player.next()
             } label: {
                 Image(systemName: "forward.fill")
@@ -537,6 +701,13 @@ struct NowPlayingView: View {
                 .foregroundStyle(.primary)
 
                 HStack(spacing: 32) {
+                    Button {
+                        player.toggleShuffle()
+                    } label: {
+                        Label("Shuffle", systemImage: "shuffle")
+                    }
+                    .tint(player.isShuffling ? .red : .secondary)
+
                     Button {
                         showLyrics.toggle()
                     } label: {

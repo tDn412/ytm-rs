@@ -13,6 +13,7 @@ void ytm_free_string(char *ptr);
 char *ytm_init(const char *data_dir, const char *downloads_dir);
 char *ytm_home(const char *params);
 char *ytm_search(const char *query);
+char *ytm_library(void);
 char *ytm_collection(const char *browse_id);
 char *ytm_resolve_stream(const char *video_id);
 char *ytm_download_song(const char *track_json);

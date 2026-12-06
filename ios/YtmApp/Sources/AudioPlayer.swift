@@ -17,6 +17,9 @@ final class AudioPlayer: ObservableObject {
     @Published var isLocalPlayback: Bool = false
     @Published var lyrics: YtmLyrics?
     @Published var errorMessage: String?
+    @Published var isShuffling: Bool = false
+    /// The queue in its original order, to go back to when shuffle is switched off.
+    private var orderedQueue: [YtmTrack] = []
 
     private var player: AVPlayer?
     private var timeObserver: Any?
@@ -59,14 +62,38 @@ final class AudioPlayer: ObservableObject {
     }
 
     func play(track: YtmTrack, in list: [YtmTrack]? = nil) {
-        if let list {
-            queue = list
-            currentIndex = list.firstIndex(where: { $0.id == track.id }) ?? 0
-        } else {
-            queue = [track]
+        orderedQueue = list ?? [track]
+        if isShuffling {
+            queue = shuffled(orderedQueue, first: track)
             currentIndex = 0
+        } else {
+            queue = orderedQueue
+            currentIndex = queue.firstIndex(where: { $0.id == track.id }) ?? 0
         }
         loadAndPlay(track)
+    }
+
+    /// Plays `list` in random order.
+    func playShuffled(_ list: [YtmTrack]) {
+        guard let first = list.randomElement() else { return }
+        isShuffling = true
+        play(track: first, in: list)
+    }
+
+    func toggleShuffle() {
+        isShuffling.toggle()
+        guard let current = currentTrack, !orderedQueue.isEmpty else { return }
+        if isShuffling {
+            queue = shuffled(orderedQueue, first: current)
+            currentIndex = 0
+        } else {
+            queue = orderedQueue
+            currentIndex = queue.firstIndex(where: { $0.id == current.id }) ?? 0
+        }
+    }
+
+    private func shuffled(_ list: [YtmTrack], first: YtmTrack) -> [YtmTrack] {
+        [first] + list.filter { $0.id != first.id }.shuffled()
     }
 
     private func loadAndPlay(_ track: YtmTrack) {

@@ -284,6 +284,28 @@ pub extern "C" fn ytm_home(params: *const c_char) -> *mut c_char {
     to_c_json(res)
 }
 
+#[derive(Serialize)]
+struct LibraryDto {
+    playlists: Vec<CardDto>,
+    albums: Vec<CardDto>,
+}
+
+/// The signed-in account's saved playlists and albums.
+#[unsafe(no_mangle)]
+pub extern "C" fn ytm_library() -> *mut c_char {
+    let res: anyhow::Result<LibraryDto> = (|| {
+        let c = core()?;
+        anyhow::ensure!(c.api.account().is_some(), "Sign in to see your library");
+        let playlists = c.rt.block_on(ytm::saved_playlists(&c.api))?;
+        let albums = c.rt.block_on(ytm::saved_albums(&c.api)).unwrap_or_default();
+        Ok(LibraryDto {
+            playlists: playlists.iter().map(map_card).collect(),
+            albums: albums.iter().map(map_card).collect(),
+        })
+    })();
+    to_c_json(res)
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn ytm_search(query: *const c_char) -> *mut c_char {
     let q = c_str(query).unwrap_or_default();
