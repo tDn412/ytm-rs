@@ -20,6 +20,7 @@ localzone = "0.3"
 lofty = "0.25"
 log = "0.4"
 mp4ameta = "0.13"
+mpeg2ts-reader = "0.18"
 ogg = "0.9"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "json", "socks"] }
 rodio = { version = "0.22", default-features = false, features = ["symphonia-aac", "symphonia-isomp4", "symphonia-mp3"] }
