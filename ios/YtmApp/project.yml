@@ -2,7 +2,7 @@ name: YtmApp
 options:
   bundleIdPrefix: com.tdn412.ytmrs
   deploymentTarget:
-    iOS: "16.0"
+    iOS: "17.0"
 targets:
   YtmApp:
     type: application
