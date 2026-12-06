@@ -123,6 +123,8 @@ pub struct HlsStream {
     pub segments: Vec<(f64, String)>,
     pub duration_ms: u64,
     pub loudness_db: Option<f32>,
+    /// The audio media playlist itself, which an HLS player (AVPlayer) can play as it is.
+    pub playlist_url: String,
 }
 
 /// HLS audio: itag 234, the AAC-LC of itag 140. (233, HE-AAC, needs SBR, which
@@ -136,13 +138,13 @@ pub async fn hls_audio(http: &reqwest::Client, video_id: &str, visitor_data: &st
     };
     let master = get(master_url.to_owned()).await?;
     let media_url = hls_audio_playlist(&master, "234").ok_or_else(|| anyhow::anyhow!("no AAC audio (234) in the HLS manifest"))?;
-    let (segments, listed) = hls_segments(&get(media_url).await?);
+    let (segments, listed) = hls_segments(&get(media_url.clone()).await?);
     anyhow::ensure!(!segments.is_empty(), "empty HLS audio playlist");
     let formats = resp["streamingData"]["adaptiveFormats"].as_array().map(Vec::as_slice).unwrap_or_default();
     let aac = formats.iter().find(|f| f["itag"] == 140);
     let duration_ms = aac.and_then(|f| f["approxDurationMs"].as_str()?.parse().ok()).unwrap_or((listed * 1000.0) as u64);
     log::info!("visionOS: {video_id} HLS itag 234 ({} segments)", segments.len());
-    Ok(HlsStream { segments, duration_ms, loudness_db: loudness(&resp, aac.unwrap_or(&Value::Null)) })
+    Ok(HlsStream { segments, duration_ms, loudness_db: loudness(&resp, aac.unwrap_or(&Value::Null)), playlist_url: media_url })
 }
 
 /// The URI of an HLS master playlist's audio rendition in `group`.

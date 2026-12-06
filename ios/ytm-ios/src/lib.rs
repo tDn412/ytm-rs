@@ -321,20 +321,63 @@ pub extern "C" fn ytm_collection(browse_id: *const c_char) -> *mut c_char {
     to_c_json(res)
 }
 
+/// Appends a line to `ytm.log` in the data directory, to see which path played a song.
+fn dlog(msg: &str) {
+    use std::io::Write;
+    if let Some(c) = CORE.get()
+        && let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(c.data_dir.join("ytm.log"))
+    {
+        let _ = writeln!(f, "{msg}");
+    }
+}
+
+/// Whether googlevideo refuses this file past its first MiB (a YouTube experiment on
+/// some networks): the file then can't be played or saved whole, but HLS can.
+async fn cut_off(http: &reqwest::Client, url: &str, ua: &str, size: u64) -> bool {
+    if size <= 1 << 20 {
+        return false;
+    }
+    let probe = http
+        .get(url)
+        .header("User-Agent", ua)
+        .header("Range", "bytes=1048576-1048577")
+        .timeout(std::time::Duration::from_secs(8))
+        .send()
+        .await;
+    match probe {
+        Ok(r) => !r.status().is_success(),
+        Err(_) => false,
+    }
+}
+
 async fn resolve_aac_stream(c: &Core, video_id: &str) -> anyhow::Result<(innertube::Stream, String)> {
     let http = proxy::http();
+    // Like desktop: the web player's streams need a PO token (403 / cut off at 1 MiB),
+    // so only Premium accounts take that path; everyone else uses visionOS below.
     if let Some(session) = c.api.account() {
-        if let Ok(webmusic::Audio::YouTube(s)) =
-            session.audio_stream(&http, &c.solver, video_id, innertube::Want::Aac).await
-        {
-            return Ok((s, webmusic::UA.to_owned()));
+        if session.is_premium(&http).await.unwrap_or(false) {
+            match session.audio_stream(&http, &c.solver, video_id, innertube::Want::Aac).await {
+                Ok(webmusic::Audio::YouTube(s)) => {
+                    dlog(&format!("{video_id}: web music (Premium)"));
+                    return Ok((s, webmusic::UA.to_owned()));
+                }
+                Ok(_) => {}
+                Err(e) => dlog(&format!("{video_id}: web music failed: {e:#}")),
+            }
         }
     }
     let vd = c.api.visitor_data(false).await.unwrap_or_default();
     match innertube::audio_stream(&http, video_id, &vd, innertube::Want::Aac).await {
-        Ok(s) => Ok((s, innertube::UA.to_owned())),
-        Err(_) => {
-            let s = innertube::ios_producer_audio_stream(&http, video_id, &vd).await?;
+        Ok(s) => {
+            dlog(&format!("{video_id}: visionOS file, {} bytes", s.size));
+            Ok((s, innertube::UA.to_owned()))
+        }
+        Err(e) => {
+            dlog(&format!("{video_id}: visionOS failed: {e:#}"));
+            let s = innertube::ios_producer_audio_stream(&http, video_id, &vd)
+                .await
+                .map_err(|ios| anyhow::anyhow!("visionOS: {e:#}; iOS Producer: {ios:#}"))?;
+            dlog(&format!("{video_id}: iOS Producer file, {} bytes", s.size));
             Ok((s, innertube::IOS_PRODUCER_UA.to_owned()))
         }
     }
@@ -356,7 +399,16 @@ pub extern "C" fn ytm_resolve_stream(video_id: *const c_char) -> *mut c_char {
             });
         }
         let c = core()?;
-        let (s, _) = c.rt.block_on(resolve_aac_stream(c, &vid))?;
+        let (s, ua) = c.rt.block_on(resolve_aac_stream(c, &vid))?;
+        let http = proxy::http();
+        if c.rt.block_on(cut_off(&http, &s.url, &ua, s.size)) {
+            // AVPlayer plays the HLS audio playlist as it is.
+            let vd = c.rt.block_on(c.api.visitor_data(false)).unwrap_or_default();
+            let h = c.rt.block_on(innertube::hls_audio(&http, &vid, &vd))
+                .map_err(|e| anyhow::anyhow!("the file stream is cut off at 1 MiB and HLS failed: {e:#}"))?;
+            dlog(&format!("{vid}: file cut off at 1 MiB, playing HLS"));
+            return Ok(StreamDto { url: h.playlist_url, is_local: false, duration_ms: h.duration_ms, loudness_db: h.loudness_db });
+        }
         Ok(StreamDto {
             url: s.url,
             is_local: false,
@@ -378,6 +430,10 @@ pub extern "C" fn ytm_download_song(track_json: *const c_char) -> *mut c_char {
         let c = core()?;
         let (s, ua) = c.rt.block_on(resolve_aac_stream(c, &track.id))?;
         let http = proxy::http().clone();
+        if c.rt.block_on(cut_off(&http, &s.url, &ua, s.size)) {
+            dlog(&format!("{}: download blocked, file cut off at 1 MiB", track.id));
+            anyhow::bail!("YouTube cuts this network's file downloads off at 1 MiB; playing works, saving doesn't yet");
+        }
         let shared = stream::Shared::new(s.size, s.duration_ms, s.loudness_db, false, false);
         c.rt.block_on(stream::download(http.clone(), stream::Media::File(s.url), ua, shared.clone(), None));
         if let Some(err) = shared.error() {
