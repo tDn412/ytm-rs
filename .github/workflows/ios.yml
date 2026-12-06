@@ -1,0 +1,58 @@
+name: Build iOS IPA (Unsigned)
+
+on:
+  push:
+    branches: [ios]
+  workflow_dispatch:
+
+jobs:
+  build-ios:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust for iOS
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ios/ytm-ios
+
+      - name: Build ytm-ios staticlib
+        run: cargo build --manifest-path ios/ytm-ios/Cargo.toml --release --target aarch64-apple-ios
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ios/YtmApp
+        run: xcodegen generate
+
+      - name: Build unsigned iOS app
+        run: |
+          xcodebuild \
+            -project ios/YtmApp/YtmApp.xcodeproj \
+            -scheme YtmApp \
+            -configuration Release \
+            -sdk iphoneos \
+            -arch arm64 \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            SYMROOT="$PWD/build" \
+            build
+
+      - name: Package unsigned IPA
+        run: |
+          mkdir -p Payload
+          cp -r build/Release-iphoneos/ytm-rs.app Payload/
+          zip -r ytm-rs-ios-unsigned.ipa Payload
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ytm-rs-ios-unsigned
+          path: ytm-rs-ios-unsigned.ipa

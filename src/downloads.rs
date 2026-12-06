@@ -390,6 +390,7 @@ fn retime_settled(video_id: &str, wait: impl FnOnce()) -> bool {
 }
 
 /// Ask for a new folder (the system picker, on its own thread).
+#[cfg(not(target_os = "ios"))]
 pub fn pick_folder(ctx: &egui::Context) {
     let ctx = ctx.clone();
     std::thread::spawn(move || {

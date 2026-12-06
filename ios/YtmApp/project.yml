@@ -1,0 +1,33 @@
+name: YtmApp
+options:
+  bundleIdPrefix: com.tdn412.ytmrs
+  deploymentTarget:
+    iOS: "16.0"
+targets:
+  YtmApp:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.tdn412.ytmrs
+        PRODUCT_NAME: ytm-rs
+        INFOPLIST_FILE: Sources/Info.plist
+        SWIFT_VERSION: "5.0"
+        SWIFT_INCLUDE_PATHS: "$(SRCROOT)/../ytm-ios/include"
+        LIBRARY_SEARCH_PATHS: "$(SRCROOT)/../ytm-ios/target/aarch64-apple-ios/release"
+        OTHER_LDFLAGS:
+          - "-lytm_ios"
+          - "-lc++"
+          - "-lresolv"
+        ENABLE_BITCODE: NO
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGN_IDENTITY: ""
+    dependencies:
+      - sdk: AVFoundation.framework
+      - sdk: MediaPlayer.framework
+      - sdk: WebKit.framework
+      - sdk: Security.framework
+      - sdk: SystemConfiguration.framework

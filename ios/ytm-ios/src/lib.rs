@@ -1,0 +1,533 @@
+#![allow(dead_code)]
+
+use std::collections::HashMap;
+use std::ffi::{CStr, CString, c_char};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::Serialize;
+
+// Minimal i18n macro shim for core modules.
+#[macro_export]
+macro_rules! tr {
+    ($id:expr $(, $k:ident = $v:expr)* $(,)?) => {{
+        $(let _ = &$v;)*
+        $id.to_owned()
+    }};
+}
+
+pub fn unix_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
+}
+
+pub fn unix_secs() -> u64 {
+    unix_ms() / 1000
+}
+
+mod backend;
+
+mod deeplink {
+    pub fn parse(_word: &str) -> Option<String> {
+        None
+    }
+}
+
+mod turnstile {
+    pub fn obtain(_profile: Option<std::path::PathBuf>) -> anyhow::Result<String> {
+        anyhow::bail!("turnstile verification is not supported on iOS")
+    }
+}
+
+#[path = "../../../src/downloads.rs"]
+mod downloads;
+#[path = "../../../src/hls.rs"]
+mod hls;
+#[path = "../../../src/innertube.rs"]
+mod innertube;
+#[path = "../../../src/jsc.rs"]
+mod jsc;
+#[path = "../../../src/link.rs"]
+mod link;
+#[path = "../../../src/locale.rs"]
+mod locale;
+#[path = "../../../src/lyrics.rs"]
+mod lyrics;
+#[path = "../../../src/m4a.rs"]
+mod m4a;
+#[path = "../../../src/model.rs"]
+mod model;
+#[path = "../../../src/opus.rs"]
+mod opus;
+#[path = "../../../src/proxy.rs"]
+mod proxy;
+#[path = "../../../src/stream.rs"]
+mod stream;
+#[path = "../../../src/vault.rs"]
+mod vault;
+#[path = "../../../src/webmusic.rs"]
+mod webmusic;
+#[path = "../../../src/ytm.rs"]
+mod ytm;
+#[path = "../../../src/ytmapi.rs"]
+mod ytmapi;
+
+struct Core {
+    rt: tokio::runtime::Runtime,
+    data_dir: PathBuf,
+    api: ytmapi::Api,
+    solver: jsc::Solver,
+    lyrics: lyrics::Client,
+}
+
+static CORE: OnceLock<Core> = OnceLock::new();
+
+fn core() -> anyhow::Result<&'static Core> {
+    CORE.get().ok_or_else(|| anyhow::anyhow!("ytm-ios not initialized"))
+}
+
+fn c_str(ptr: *const c_char) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+    unsafe { CStr::from_ptr(ptr) }.to_str().ok().map(str::to_owned)
+}
+
+fn to_c_json<T: Serialize>(res: anyhow::Result<T>) -> *mut c_char {
+    #[derive(Serialize)]
+    struct OkResp<T> {
+        ok: bool,
+        data: T,
+    }
+    #[derive(Serialize)]
+    struct ErrResp {
+        ok: bool,
+        error: String,
+    }
+    let json = match res {
+        Ok(data) => serde_json::to_string(&OkResp { ok: true, data }).unwrap_or_else(|e| {
+            serde_json::to_string(&ErrResp { ok: false, error: e.to_string() }).unwrap()
+        }),
+        Err(e) => serde_json::to_string(&ErrResp { ok: false, error: format!("{e:#}") }).unwrap(),
+    };
+    CString::new(json).unwrap_or_default().into_raw()
+}
+
+#[derive(Serialize)]
+struct CardDto {
+    title: String,
+    subtitle: String,
+    browse_id: Option<String>,
+    video_id: Option<String>,
+    thumb_url: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ShelfDto {
+    title: String,
+    tracks: Vec<model::Track>,
+    cards: Vec<CardDto>,
+}
+
+#[derive(Serialize)]
+struct HomeDto {
+    shelves: Vec<ShelfDto>,
+    continuation: Option<String>,
+}
+
+#[derive(Serialize)]
+struct CollectionDto {
+    id: String,
+    is_album: bool,
+    title: String,
+    subtitle: String,
+    thumb_url: Option<String>,
+    tracks: Vec<model::Track>,
+}
+
+#[derive(Serialize)]
+struct StreamDto {
+    url: String,
+    is_local: bool,
+    duration_ms: u64,
+    loudness_db: Option<f32>,
+}
+
+#[derive(Serialize)]
+struct DownloadItemDto {
+    track: model::Track,
+    path: String,
+}
+
+#[derive(Serialize)]
+struct LyricsLineDto {
+    start_ms: Option<u64>,
+    text: String,
+}
+
+#[derive(Serialize)]
+struct LyricsDto {
+    synced: bool,
+    lines: Vec<LyricsLineDto>,
+}
+
+fn map_card(c: &model::Card) -> CardDto {
+    let (browse_id, video_id) = match &c.target {
+        model::Target::Album(id)
+        | model::Target::Playlist(id)
+        | model::Target::Artist(id)
+        | model::Target::Channel(id) => (Some(id.clone()), None),
+        model::Target::Song(id) => (None, Some(id.clone())),
+    };
+    CardDto {
+        title: c.title.clone(),
+        subtitle: c.subtitle.clone(),
+        browse_id,
+        video_id,
+        thumb_url: model::pick(&c.thumbs, 300).map(str::to_owned),
+    }
+}
+
+fn map_shelf(s: &model::Shelf) -> ShelfDto {
+    match &s.kind {
+        model::ShelfKind::Tracks(tracks) => ShelfDto {
+            title: s.title.clone(),
+            tracks: tracks.clone(),
+            cards: Vec::new(),
+        },
+        model::ShelfKind::Cards(cards) => ShelfDto {
+            title: s.title.clone(),
+            tracks: Vec::new(),
+            cards: cards.iter().map(map_card).collect(),
+        },
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ytm_free_string(ptr: *mut c_char) {
+    if !ptr.is_null() {
+        unsafe {
+            let _ = CString::from_raw(ptr);
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ytm_init(data_dir: *const c_char, downloads_dir: *const c_char) -> *mut c_char {
+    let res: anyhow::Result<bool> = (|| {
+        if CORE.get().is_some() {
+            return Ok(true);
+        }
+        let data = c_str(data_dir).ok_or_else(|| anyhow::anyhow!("missing data_dir"))?;
+        let dl = c_str(downloads_dir).ok_or_else(|| anyhow::anyhow!("missing downloads_dir"))?;
+        let data_path = PathBuf::from(data);
+        let dl_path = PathBuf::from(dl);
+        std::fs::create_dir_all(&data_path)?;
+        std::fs::create_dir_all(&dl_path)?;
+
+        proxy::init(&data_path);
+        downloads::init(
+            &data_path,
+            dl_path.to_string_lossy().as_ref(),
+            false,
+            downloads::FileLyrics::Synced,
+            downloads::FileFormat::Aac,
+            false,
+        );
+        downloads::set_lyric_choice(
+            vec![
+                (lyrics::Provider::LyricsPlus, true),
+                (lyrics::Provider::Lrclib, true),
+                (lyrics::Provider::YouTube, true),
+            ],
+            HashMap::new(),
+            HashMap::new(),
+        );
+
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+        let api = ytmapi::Api::new(&data_path);
+        if let Some(session) = webmusic::Session::load(&data_path) {
+            api.set_account(Some(session));
+        }
+        let solver = jsc::Solver::new(&data_path);
+        let lyrics_client = lyrics::Client::new(proxy::http().clone(), &data_path);
+
+        let _ = CORE.set(Core {
+            rt,
+            data_dir: data_path,
+            api,
+            solver,
+            lyrics: lyrics_client,
+        });
+        Ok(true)
+    })();
+    to_c_json(res)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ytm_home(params: *const c_char) -> *mut c_char {
+    let p = c_str(params).filter(|s| !s.is_empty());
+    let res: anyhow::Result<HomeDto> = (|| {
+        let c = core()?;
+        let auth = c.api.account().is_some();
+        let page = c.rt.block_on(ytm::home(&c.api, p.as_deref(), auth))?;
+        Ok(HomeDto {
+            shelves: page.shelves.iter().map(map_shelf).collect(),
+            continuation: page.continuation,
+        })
+    })();
+    to_c_json(res)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ytm_search(query: *const c_char) -> *mut c_char {
+    let q = c_str(query).unwrap_or_default();
+    let res: anyhow::Result<Vec<model::Track>> = (|| {
+        let c = core()?;
+        if q.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let auth = c.api.account().is_some();
+        c.rt.block_on(ytm::search_songs(&c.api, &q, auth))
+    })();
+    to_c_json(res)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ytm_collection(browse_id: *const c_char) -> *mut c_char {
+    let id = c_str(browse_id).unwrap_or_default();
+    let res: anyhow::Result<CollectionDto> = (|| {
+        let c = core()?;
+        let auth = c.api.account().is_some();
+        let col = if id.starts_with("MPREb_") || id.starts_with("OLAK5uy_") {
+            c.rt.block_on(ytm::album(&c.api, &id))?
+        } else {
+            c.rt.block_on(ytm::playlist(&c.api, &id, auth, None))?
+        };
+        Ok(CollectionDto {
+            id: col.id,
+            is_album: col.is_album,
+            title: col.title,
+            subtitle: col.subtitle,
+            thumb_url: model::pick(&col.thumbs, 400).map(str::to_owned),
+            tracks: col.tracks,
+        })
+    })();
+    to_c_json(res)
+}
+
+async fn resolve_aac_stream(c: &Core, video_id: &str) -> anyhow::Result<(innertube::Stream, String)> {
+    let http = proxy::http();
+    if let Some(session) = c.api.account() {
+        if let Ok(s) = session.audio_stream(http, &c.solver, video_id, innertube::Want::Aac).await {
+            return Ok((s, webmusic::UA.to_owned()));
+        }
+    }
+    let vd = c.api.visitor_data().await.unwrap_or_default();
+    match innertube::audio_stream(http, video_id, &vd, innertube::Want::Aac).await {
+        Ok(s) => Ok((s, innertube::UA.to_owned())),
+        Err(_) => {
+            let s = innertube::ios_producer_audio_stream(http, video_id, &vd).await?;
+            Ok((s, innertube::IOS_PRODUCER_UA.to_owned()))
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ytm_resolve_stream(video_id: *const c_char) -> *mut c_char {
+    let vid = c_str(video_id).unwrap_or_default();
+    let res: anyhow::Result<StreamDto> = (|| {
+        if let Some(local) = downloads::path(&vid) {
+            let url = url::Url::from_file_path(&local)
+                .map(|u| u.to_string())
+                .unwrap_or_else(|_| format!("file://{}", local.display()));
+            return Ok(StreamDto {
+                url,
+                is_local: true,
+                duration_ms: downloads::duration(&vid).unwrap_or(0) as u64 * 1000,
+                loudness_db: None,
+            });
+        }
+        let c = core()?;
+        let (s, _) = c.rt.block_on(resolve_aac_stream(c, &vid))?;
+        Ok(StreamDto {
+            url: s.url,
+            is_local: false,
+            duration_ms: s.duration_ms,
+            loudness_db: s.loudness_db,
+        })
+    })();
+    to_c_json(res)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ytm_download_song(track_json: *const c_char) -> *mut c_char {
+    let raw = c_str(track_json).unwrap_or_default();
+    let res: anyhow::Result<String> = (|| {
+        let track: model::Track = serde_json::from_str(&raw)?;
+        if let Some(existing) = downloads::file_for(&track) {
+            return Ok(existing.to_string_lossy().into_owned());
+        }
+        let c = core()?;
+        let (s, ua) = c.rt.block_on(resolve_aac_stream(c, &track.id))?;
+        let http = proxy::http().clone();
+        let shared = stream::Shared::new(s.size, s.duration_ms, s.loudness_db, false, false);
+        c.rt.block_on(stream::download(http.clone(), stream::Media::File(s.url), ua, shared.clone(), None));
+        if let Some(err) = shared.error() {
+            anyhow::bail!("download failed: {err}");
+        }
+        let audio = shared.bytes().ok_or_else(|| anyhow::anyhow!("incomplete download"))?;
+
+        let cover = if let Some(url) = model::pick(&track.thumbs, 500) {
+            c.rt.block_on(async {
+                http.get(url).send().await.ok()?.bytes().await.ok().map(|b| b.to_vec())
+            })
+        } else {
+            None
+        };
+
+        let artist = track.artist_line();
+        let album = track.album.as_ref().map(|a| a.name.as_str()).unwrap_or("");
+        let q = lyrics::Query {
+            video_id: &track.id,
+            title: &track.title,
+            artist: &artist,
+            album,
+            duration_ms: s.duration_ms,
+        };
+        let lyr = c.rt.block_on(c.lyrics.fetch(&q, ytm::lyrics(&c.api, &track.id))).ok();
+
+        let saved_path = downloads::save(
+            &track,
+            &audio,
+            s.duration_ms,
+            s.loudness_db,
+            cover,
+            lyr.as_ref(),
+            None,
+        )?;
+        Ok(saved_path.to_string_lossy().into_owned())
+    })();
+    to_c_json(res)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ytm_list_downloads() -> *mut c_char {
+    let items: Vec<DownloadItemDto> = downloads::all()
+        .into_iter()
+        .filter_map(|t| {
+            let p = downloads::file_for(&t)?;
+            Some(DownloadItemDto {
+                track: t,
+                path: p.to_string_lossy().into_owned(),
+            })
+        })
+        .collect();
+    to_c_json(Ok(items))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ytm_delete_download(video_id: *const c_char) -> *mut c_char {
+    let vid = c_str(video_id).unwrap_or_default();
+    let res: anyhow::Result<bool> = (|| {
+        if let Some(p) = downloads::path(&vid) {
+            if p.exists() {
+                std::fs::remove_file(&p)?;
+            }
+            // Refresh index by reading downloads::all()
+            let _ = downloads::all();
+            return Ok(true);
+        }
+        Ok(false)
+    })();
+    to_c_json(res)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ytm_is_downloaded(video_id: *const c_char) -> bool {
+    let Some(vid) = c_str(video_id) else {
+        return false;
+    };
+    downloads::path(&vid).is_some()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ytm_lyrics(
+    video_id: *const c_char,
+    title: *const c_char,
+    artist: *const c_char,
+    album: *const c_char,
+    duration_ms: u64,
+) -> *mut c_char {
+    let vid = c_str(video_id).unwrap_or_default();
+    let title = c_str(title).unwrap_or_default();
+    let artist = c_str(artist).unwrap_or_default();
+    let album = c_str(album).unwrap_or_default();
+
+    let res: anyhow::Result<LyricsDto> = (|| {
+        let set = if let Some(saved) = downloads::saved_lyrics(&vid) {
+            saved
+        } else {
+            let c = core()?;
+            let q = lyrics::Query {
+                video_id: &vid,
+                title: &title,
+                artist: &artist,
+                album: &album,
+                duration_ms,
+            };
+            c.rt.block_on(c.lyrics.fetch(&q, ytm::lyrics(&c.api, &vid)))?
+        };
+        let order = [
+            (lyrics::Provider::LyricsPlus, true),
+            (lyrics::Provider::Lrclib, true),
+            (lyrics::Provider::YouTube, true),
+        ];
+        let Some(provider) = lyrics::choose(&order, &HashMap::new(), &vid, &set) else {
+            return Ok(LyricsDto { synced: false, lines: Vec::new() });
+        };
+        let lyr = set.get(provider).ok_or_else(|| anyhow::anyhow!("no lyrics"))?;
+        let lines = lyr
+            .lines
+            .iter()
+            .map(|l| LyricsLineDto {
+                start_ms: l.start.map(|d| d.as_millis() as u64),
+                text: l.text.clone(),
+            })
+            .collect();
+        Ok(LyricsDto {
+            synced: lyr.sync != lyrics::Sync::None,
+            lines,
+        })
+    })();
+    to_c_json(res)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ytm_set_cookies(cookie_header: *const c_char) -> *mut c_char {
+    let cookie = c_str(cookie_header).unwrap_or_default();
+    let res: anyhow::Result<bool> = (|| {
+        let c = core()?;
+        let session = webmusic::Session::new(cookie, 0, None);
+        session.save(&c.data_dir);
+        c.api.set_account(Some(session));
+        Ok(true)
+    })();
+    to_c_json(res)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ytm_is_signed_in() -> bool {
+    core().is_ok_and(|c| c.api.account().is_some())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ytm_sign_out() -> *mut c_char {
+    let res: anyhow::Result<bool> = (|| {
+        let c = core()?;
+        webmusic::Session::remove(&c.data_dir);
+        c.api.set_account(None);
+        Ok(true)
+    })();
+    to_c_json(res)
+}

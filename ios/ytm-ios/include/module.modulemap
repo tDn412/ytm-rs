@@ -1,0 +1,4 @@
+module YtmIos {
+    header "ytm_ios.h"
+    export *
+}

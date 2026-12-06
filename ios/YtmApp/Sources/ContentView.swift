@@ -1,0 +1,642 @@
+import SwiftUI
+import WebKit
+
+@MainActor
+final class AppState: ObservableObject {
+    @Published var downloads: [YtmDownloadItem] = []
+    @Published var downloadingIds: Set<String> = []
+    @Published var downloadedIds: Set<String> = []
+    @Published var signedIn: Bool = false
+
+    init() {
+        refreshDownloads()
+        signedIn = RustBridge.shared.isSignedIn()
+    }
+
+    func refreshDownloads() {
+        Task {
+            if let items = try? await RustBridge.shared.listDownloads() {
+                self.downloads = items
+                self.downloadedIds = Set(items.map(\.track.id))
+            }
+        }
+    }
+
+    func download(_ track: YtmTrack) {
+        guard !downloadingIds.contains(track.id) else { return }
+        downloadingIds.insert(track.id)
+        Task {
+            defer { self.downloadingIds.remove(track.id) }
+            do {
+                _ = try await RustBridge.shared.downloadSong(track)
+                self.refreshDownloads()
+            } catch {
+                AudioPlayer.shared.errorMessage = "Download failed: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    func deleteDownload(videoId: String) {
+        Task {
+            try? await RustBridge.shared.deleteDownload(videoId: videoId)
+            self.refreshDownloads()
+        }
+    }
+}
+
+struct ContentView: View {
+    @StateObject private var appState = AppState()
+    @StateObject private var player = AudioPlayer.shared
+    @State private var showNowPlaying = false
+    @State private var showLogin = false
+
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            TabView {
+                HomeView(showLogin: $showLogin)
+                    .tabItem { Label("Home", systemImage: "house.fill") }
+
+                SearchView()
+                    .tabItem { Label("Search", systemImage: "magnifyingglass") }
+
+                OfflineView()
+                    .tabItem { Label("Offline", systemImage: "arrow.down.circle.fill") }
+            }
+            .environmentObject(appState)
+
+            if let track = player.currentTrack {
+                MiniPlayerBar(track: track)
+                    .padding(.bottom, 49)
+                    .onTapGesture { showNowPlaying = true }
+            }
+        }
+        .sheet(isPresented: $showNowPlaying) {
+            NowPlayingView()
+                .environmentObject(appState)
+        }
+        .sheet(isPresented: $showLogin) {
+            GoogleLoginSheet(onSignedIn: {
+                appState.signedIn = true
+                showLogin = false
+            })
+        }
+        .preferredColorScheme(.dark)
+    }
+}
+
+struct HomeView: View {
+    @EnvironmentObject var appState: AppState
+    @Binding var showLogin: Bool
+    @State private var shelves: [YtmShelf] = []
+    @State private var loading = false
+    @State private var error: String?
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if loading && shelves.isEmpty {
+                    ProgressView("Loading YouTube Music...")
+                } else if let error, shelves.isEmpty {
+                    VStack(spacing: 12) {
+                        Text("Offline or unavailable").font(.headline)
+                        Text(error).font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                        Button("Retry") { load() }
+                    }
+                    .padding()
+                } else {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 20) {
+                            ForEach(shelves) { shelf in
+                                VStack(alignment: .leading, spacing: 10) {
+                                    Text(shelf.title)
+                                        .font(.title3.bold())
+                                        .padding(.horizontal)
+
+                                    if !shelf.tracks.isEmpty {
+                                        ForEach(shelf.tracks) { track in
+                                            TrackRow(track: track, queue: shelf.tracks)
+                                                .padding(.horizontal)
+                                        }
+                                    }
+
+                                    if !shelf.cards.isEmpty {
+                                        ScrollView(.horizontal, showsIndicators: false) {
+                                            HStack(spacing: 12) {
+                                                ForEach(shelf.cards) { card in
+                                                    if let browseId = card.browse_id {
+                                                        NavigationLink(destination: CollectionView(browseId: browseId).environmentObject(appState)) {
+                                                            CardTile(card: card)
+                                                        }
+                                                        .buttonStyle(.plain)
+                                                    } else if let vid = card.video_id {
+                                                        CardTile(card: card)
+                                                            .onTapGesture {
+                                                                let t = YtmTrack(
+                                                                    id: vid,
+                                                                    title: card.title,
+                                                                    artists: [YtmLink(name: card.subtitle, id: nil)],
+                                                                    album: nil,
+                                                                    duration: nil,
+                                                                    thumbs: card.thumb_url.map { [YtmThumb(url: $0, width: 300, height: 300)] } ?? []
+                                                                )
+                                                                AudioPlayer.shared.play(track: t)
+                                                            }
+                                                    }
+                                                }
+                                            }
+                                            .padding(.horizontal)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .padding(.bottom, 80)
+                    }
+                    .refreshable { load() }
+                }
+            }
+            .navigationTitle("ytm-rs")
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    if appState.signedIn {
+                        Button("Sign Out") {
+                            Task {
+                                try? await RustBridge.shared.signOut()
+                                appState.signedIn = false
+                                load()
+                            }
+                        }
+                    } else {
+                        Button("Sign In") { showLogin = true }
+                    }
+                }
+            }
+            .onAppear {
+                if shelves.isEmpty { load() }
+            }
+        }
+    }
+
+    private func load() {
+        loading = true
+        error = nil
+        Task {
+            do {
+                let home = try await RustBridge.shared.home()
+                self.shelves = home.shelves
+            } catch {
+                self.error = error.localizedDescription
+            }
+            self.loading = false
+        }
+    }
+}
+
+struct SearchView: View {
+    @EnvironmentObject var appState: AppState
+    @State private var query = ""
+    @State private var results: [YtmTrack] = []
+    @State private var loading = false
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if loading {
+                    ProgressView()
+                }
+                ForEach(results) { track in
+                    TrackRow(track: track, queue: results)
+                }
+            }
+            .listStyle(.plain)
+            .navigationTitle("Search")
+            .searchable(text: $query, prompt: "Songs, artists...")
+            .onSubmit(of: .search) { runSearch() }
+            .safeAreaInset(edge: .bottom) { Color.clear.frame(height: 64) }
+        }
+    }
+
+    private func runSearch() {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return }
+        loading = true
+        Task {
+            results = (try? await RustBridge.shared.search(query: q)) ?? []
+            loading = false
+        }
+    }
+}
+
+struct OfflineView: View {
+    @EnvironmentObject var appState: AppState
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if appState.downloads.isEmpty {
+                    ContentUnavailableView(
+                        "No Offline Songs",
+                        systemImage: "arrow.down.circle",
+                        description: Text("Tap the download icon on any song to save it for offline playback.")
+                    )
+                } else {
+                    ForEach(appState.downloads) { item in
+                        TrackRow(track: item.track, queue: appState.downloads.map(\.track))
+                            .swipeActions(edge: .trailing) {
+                                Button(role: .destructive) {
+                                    appState.deleteDownload(videoId: item.track.id)
+                                } label: {
+                                    Label("Delete", systemImage: "trash")
+                                }
+                            }
+                    }
+                }
+            }
+            .listStyle(.plain)
+            .navigationTitle("Offline (\(appState.downloads.count))")
+            .toolbar {
+                if !appState.downloads.isEmpty {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Play All") {
+                            let tracks = appState.downloads.map(\.track)
+                            if let first = tracks.first {
+                                AudioPlayer.shared.play(track: first, in: tracks)
+                            }
+                        }
+                    }
+                }
+            }
+            .onAppear { appState.refreshDownloads() }
+            .safeAreaInset(edge: .bottom) { Color.clear.frame(height: 64) }
+        }
+    }
+}
+
+struct CollectionView: View {
+    @EnvironmentObject var appState: AppState
+    let browseId: String
+    @State private var collection: YtmCollection?
+    @State private var loading = true
+
+    var body: some View {
+        List {
+            if let col = collection {
+                Section {
+                    HStack(spacing: 14) {
+                        if let urlStr = col.thumb_url, let url = URL(string: urlStr) {
+                            AsyncImage(url: url) { img in
+                                img.resizable().scaledToFill()
+                            } placeholder: {
+                                Color.gray.opacity(0.3)
+                            }
+                            .frame(width: 84, height: 84)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                        }
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(col.title).font(.headline)
+                            Text(col.subtitle).font(.subheadline).foregroundStyle(.secondary)
+                            if let first = col.tracks.first {
+                                Button("Play All") {
+                                    AudioPlayer.shared.play(track: first, in: col.tracks)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(.red)
+                                .padding(.top, 4)
+                            }
+                        }
+                    }
+                }
+                ForEach(col.tracks) { track in
+                    TrackRow(track: track, queue: col.tracks)
+                }
+            } else if loading {
+                ProgressView()
+            }
+        }
+        .listStyle(.plain)
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            Task {
+                collection = try? await RustBridge.shared.collection(browseId: browseId)
+                loading = false
+            }
+        }
+        .safeAreaInset(edge: .bottom) { Color.clear.frame(height: 64) }
+    }
+}
+
+struct TrackRow: View {
+    @EnvironmentObject var appState: AppState
+    let track: YtmTrack
+    let queue: [YtmTrack]
+
+    var body: some View {
+        HStack(spacing: 12) {
+            AsyncImage(url: track.bestThumbURL) { img in
+                img.resizable().scaledToFill()
+            } placeholder: {
+                Color.gray.opacity(0.25)
+            }
+            .frame(width: 48, height: 48)
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(track.title)
+                    .font(.body)
+                    .lineLimit(1)
+                Text(track.artistLine)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer()
+
+            if appState.downloadingIds.contains(track.id) {
+                ProgressView()
+                    .frame(width: 28, height: 28)
+            } else if appState.downloadedIds.contains(track.id) {
+                Image(systemName: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+            } else {
+                Button {
+                    appState.download(track)
+                } label: {
+                    Image(systemName: "arrow.down.circle")
+                        .font(.title3)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            AudioPlayer.shared.play(track: track, in: queue)
+        }
+    }
+}
+
+struct CardTile: View {
+    let card: YtmCard
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            AsyncImage(url: card.thumb_url.flatMap(URL.init(string:))) { img in
+                img.resizable().scaledToFill()
+            } placeholder: {
+                Color.gray.opacity(0.25)
+            }
+            .frame(width: 140, height: 140)
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+
+            Text(card.title)
+                .font(.subheadline.weight(.medium))
+                .lineLimit(1)
+                .frame(width: 140, alignment: .leading)
+
+            Text(card.subtitle)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .frame(width: 140, alignment: .leading)
+        }
+    }
+}
+
+struct MiniPlayerBar: View {
+    @ObservedObject var player = AudioPlayer.shared
+    let track: YtmTrack
+
+    var body: some View {
+        HStack(spacing: 12) {
+            AsyncImage(url: track.bestThumbURL) { img in
+                img.resizable().scaledToFill()
+            } placeholder: {
+                Color.gray.opacity(0.3)
+            }
+            .frame(width: 42, height: 42)
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(track.title).font(.subheadline.weight(.semibold)).lineLimit(1)
+                HStack(spacing: 4) {
+                    if player.isLocalPlayback {
+                        Image(systemName: "arrow.down.circle.fill").font(.caption2).foregroundStyle(.green)
+                    }
+                    Text(track.artistLine).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
+
+            Spacer()
+
+            if player.isLoading {
+                ProgressView()
+            } else {
+                Button {
+                    player.togglePlayPause()
+                } label: {
+                    Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
+                        .font(.title3)
+                        .padding(6)
+                }
+                .buttonStyle(.plain)
+            }
+
+            Button {
+                player.next()
+            } label: {
+                Image(systemName: "forward.fill")
+                    .font(.body)
+                    .padding(6)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(.ultraThinMaterial)
+    }
+}
+
+struct NowPlayingView: View {
+    @EnvironmentObject var appState: AppState
+    @ObservedObject var player = AudioPlayer.shared
+    @State private var showLyrics = false
+
+    var body: some View {
+        VStack(spacing: 18) {
+            Capsule()
+                .fill(Color.secondary.opacity(0.4))
+                .frame(width: 36, height: 5)
+                .padding(.top, 10)
+
+            if let track = player.currentTrack {
+                if showLyrics, let lyr = player.lyrics, !lyr.lines.isEmpty {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 12) {
+                            ForEach(lyr.lines) { line in
+                                let active = isLineActive(line, in: lyr)
+                                Text(line.text)
+                                    .font(active ? .title3.bold() : .body)
+                                    .foregroundStyle(active ? .white : .secondary)
+                            }
+                        }
+                        .padding()
+                    }
+                    .frame(maxHeight: 320)
+                } else {
+                    AsyncImage(url: track.bestThumbURL) { img in
+                        img.resizable().scaledToFill()
+                    } placeholder: {
+                        Color.gray.opacity(0.25)
+                    }
+                    .frame(width: 280, height: 280)
+                    .clipShape(RoundedRectangle(cornerRadius: 16))
+                    .shadow(radius: 16)
+                }
+
+                VStack(spacing: 4) {
+                    Text(track.title).font(.title2.bold()).lineLimit(2).multilineTextAlignment(.center)
+                    Text(track.artistLine).font(.body).foregroundStyle(.secondary).lineLimit(1)
+                }
+                .padding(.horizontal)
+
+                if let err = player.errorMessage {
+                    Text(err).font(.caption).foregroundStyle(.red).padding(.horizontal)
+                }
+
+                VStack(spacing: 4) {
+                    Slider(
+                        value: Binding(
+                            get: { player.currentTime },
+                            set: { player.seek(to: $0) }
+                        ),
+                        in: 0...max(player.duration, 1)
+                    )
+                    .tint(.red)
+
+                    HStack {
+                        Text(formatTime(player.currentTime)).font(.caption2).foregroundStyle(.secondary)
+                        Spacer()
+                        Text(formatTime(player.duration)).font(.caption2).foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.horizontal, 24)
+
+                HStack(spacing: 42) {
+                    Button { player.previous() } label: {
+                        Image(systemName: "backward.fill").font(.title)
+                    }
+                    Button { player.togglePlayPause() } label: {
+                        Image(systemName: player.isPlaying ? "pause.circle.fill" : "play.circle.fill")
+                            .font(.system(size: 62))
+                    }
+                    Button { player.next() } label: {
+                        Image(systemName: "forward.fill").font(.title)
+                    }
+                }
+                .foregroundStyle(.primary)
+
+                HStack(spacing: 32) {
+                    Button {
+                        showLyrics.toggle()
+                    } label: {
+                        Label("Lyrics", systemImage: showLyrics ? "quote.bubble.fill" : "quote.bubble")
+                    }
+                    .tint(showLyrics ? .red : .secondary)
+
+                    if appState.downloadedIds.contains(track.id) {
+                        Label("Offline Ready", systemImage: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                    } else if appState.downloadingIds.contains(track.id) {
+                        ProgressView()
+                    } else {
+                        Button {
+                            appState.download(track)
+                        } label: {
+                            Label("Download", systemImage: "arrow.down.circle")
+                        }
+                    }
+                }
+                .font(.subheadline)
+                .padding(.top, 8)
+            }
+
+            Spacer()
+        }
+    }
+
+    private func isLineActive(_ line: YtmLyricsLine, in lyr: YtmLyrics) -> Bool {
+        guard lyr.synced, let start = line.start_ms else { return false }
+        let nowMs = UInt64(player.currentTime * 1000)
+        guard start <= nowMs else { return false }
+        let nextStart = lyr.lines.first(where: { ($0.start_ms ?? 0) > start })?.start_ms ?? UInt64.max
+        return nowMs < nextStart
+    }
+
+    private func formatTime(_ sec: Double) -> String {
+        let s = max(0, Int(sec))
+        return String(format: "%d:%02d", s / 60, s % 60)
+    }
+}
+
+struct GoogleLoginSheet: View {
+    let onSignedIn: () -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            WebViewWrapper(onCookiesCaptured: { cookie in
+                Task {
+                    try? await RustBridge.shared.setCookies(cookie)
+                    onSignedIn()
+                }
+            })
+            .navigationTitle("Sign in to YouTube Music")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Cancel") { dismiss() }
+                }
+            }
+        }
+    }
+}
+
+struct WebViewWrapper: UIViewRepresentable {
+    let onCookiesCaptured: (String) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(onCookiesCaptured: onCookiesCaptured) }
+
+    func makeUIView(context: Context) -> WKWebView {
+        let web = WKWebView()
+        web.navigationDelegate = context.coordinator
+        if let url = URL(string: "https://music.youtube.com") {
+            web.load(URLRequest(url: url))
+        }
+        return web
+    }
+
+    func updateUIView(_ uiView: WKWebView, context: Context) {}
+
+    final class Coordinator: NSObject, WKNavigationDelegate {
+        let onCookiesCaptured: (String) -> Void
+        private var done = false
+
+        init(onCookiesCaptured: @escaping (String) -> Void) {
+            self.onCookiesCaptured = onCookiesCaptured
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            guard !done else { return }
+            webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { cookies in
+                let ytCookies = cookies.filter { $0.domain.contains("youtube.com") }
+                let hasAuth = ytCookies.contains { $0.name == "SAPISID" || $0.name == "__Secure-3PAPISID" }
+                if hasAuth {
+                    self.done = true
+                    let header = ytCookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+                    self.onCookiesCaptured(header)
+                }
+            }
+        }
+    }
+}

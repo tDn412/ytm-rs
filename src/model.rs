@@ -10,6 +10,7 @@ pub struct Thumb {
 impl Thumb {
     /// UV rect that shows a centred square of this image, trimming the letterboxing of
     /// 4:3 video thumbnails and the sides of 16:9 ones.
+    #[cfg(not(target_os = "ios"))]
     pub fn square_uv(&self) -> egui::Rect {
         use egui::{pos2, Rect};
         let ratio = if self.height > 0 { self.width as f32 / self.height as f32 } else { 1.0 };
