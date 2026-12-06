@@ -325,16 +325,16 @@ async fn resolve_aac_stream(c: &Core, video_id: &str) -> anyhow::Result<(innertu
     let http = proxy::http();
     if let Some(session) = c.api.account() {
         if let Ok(webmusic::Audio::YouTube(s)) =
-            session.audio_stream(http, &c.solver, video_id, innertube::Want::Aac).await
+            session.audio_stream(&http, &c.solver, video_id, innertube::Want::Aac).await
         {
             return Ok((s, webmusic::UA.to_owned()));
         }
     }
     let vd = c.api.visitor_data(false).await.unwrap_or_default();
-    match innertube::audio_stream(http, video_id, &vd, innertube::Want::Aac).await {
+    match innertube::audio_stream(&http, video_id, &vd, innertube::Want::Aac).await {
         Ok(s) => Ok((s, innertube::UA.to_owned())),
         Err(_) => {
-            let s = innertube::ios_producer_audio_stream(http, video_id, &vd).await?;
+            let s = innertube::ios_producer_audio_stream(&http, video_id, &vd).await?;
             Ok((s, innertube::IOS_PRODUCER_UA.to_owned()))
         }
     }
