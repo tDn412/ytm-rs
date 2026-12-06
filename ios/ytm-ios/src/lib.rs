@@ -11,8 +11,11 @@ use serde::Serialize;
 // Minimal i18n macro shim for core modules.
 #[macro_export]
 macro_rules! tr {
-    ($id:expr $(, $k:ident = $v:expr)* $(,)?) => {{
-        $(let _ = &$v;)*
+    ($id:expr) => {
+        $id
+    };
+    ($id:expr $(, $k:ident = $v:expr)+ $(,)?) => {{
+        $(let _ = &$v;)+
         $id.to_owned()
     }};
 }
@@ -29,8 +32,8 @@ mod backend;
 mod video;
 
 mod i18n {
-    pub fn content_language_name(_code: &str) -> &'static str {
-        "English"
+    pub fn content_language_name(_code: &str) -> String {
+        "English".to_owned()
     }
 }
 
@@ -41,7 +44,7 @@ mod deeplink {
 }
 
 mod turnstile {
-    pub fn obtain(_profile: Option<std::path::PathBuf>) -> anyhow::Result<String> {
+    pub fn obtain(_profile: std::path::PathBuf) -> anyhow::Result<String> {
         anyhow::bail!("turnstile verification is not supported on iOS")
     }
 }
@@ -182,9 +185,8 @@ fn map_card(c: &model::Card) -> CardDto {
     let (browse_id, video_id) = match &c.target {
         model::Target::Album(id)
         | model::Target::Playlist(id)
-        | model::Target::Artist(id)
-        | model::Target::Channel(id) => (Some(id.clone()), None),
-        model::Target::Song(id) => (None, Some(id.clone())),
+        | model::Target::Artist(id) => (Some(id.clone()), None),
+        model::Target::Song(t) => (None, Some(t.id.clone())),
     };
     CardDto {
         title: c.title.clone(),
@@ -197,7 +199,7 @@ fn map_card(c: &model::Card) -> CardDto {
 
 fn map_shelf(s: &model::Shelf) -> ShelfDto {
     match &s.kind {
-        model::ShelfKind::Tracks(tracks) => ShelfDto {
+        model::ShelfKind::Songs { tracks, .. } => ShelfDto {
             title: s.title.clone(),
             tracks: tracks.clone(),
             cards: Vec::new(),
@@ -242,11 +244,7 @@ pub extern "C" fn ytm_init(data_dir: *const c_char, downloads_dir: *const c_char
             false,
         );
         downloads::set_lyric_choice(
-            vec![
-                (lyrics::Provider::LyricsPlus, true),
-                (lyrics::Provider::Lrclib, true),
-                (lyrics::Provider::YouTube, true),
-            ],
+            lyrics::Provider::ALL.into_iter().map(|p| (p, !p.is_netease())).collect(),
             HashMap::new(),
             HashMap::new(),
         );
@@ -254,7 +252,7 @@ pub extern "C" fn ytm_init(data_dir: *const c_char, downloads_dir: *const c_char
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
         let api = ytmapi::Api::new(&data_path);
         if let Some(session) = webmusic::Session::load(&data_path) {
-            api.set_account(Some(session));
+            api.sign_in(session);
         }
         let solver = jsc::Solver::new(&data_path);
         let lyrics_client = lyrics::Client::new(proxy::http().clone(), &data_path);
@@ -485,11 +483,7 @@ pub extern "C" fn ytm_lyrics(
             };
             c.rt.block_on(c.lyrics.fetch(&q, ytm::lyrics(&c.api, &vid)))?
         };
-        let order = [
-            (lyrics::Provider::LyricsPlus, true),
-            (lyrics::Provider::Lrclib, true),
-            (lyrics::Provider::YouTube, true),
-        ];
+        let order: Vec<_> = lyrics::Provider::ALL.into_iter().map(|p| (p, !p.is_netease())).collect();
         let Some(provider) = lyrics::choose(&order, &HashMap::new(), &vid, &set) else {
             return Ok(LyricsDto { synced: false, lines: Vec::new() });
         };
@@ -498,7 +492,7 @@ pub extern "C" fn ytm_lyrics(
             .lines
             .iter()
             .map(|l| LyricsLineDto {
-                start_ms: l.start.map(|d| d.as_millis() as u64),
+                start_ms: l.start.map(|ms| ms.max(0) as u64),
                 text: l.text.clone(),
             })
             .collect();
@@ -516,8 +510,7 @@ pub extern "C" fn ytm_set_cookies(cookie_header: *const c_char) -> *mut c_char {
     let res: anyhow::Result<bool> = (|| {
         let c = core()?;
         let session = webmusic::Session::new(cookie, 0, None);
-        session.save(&c.data_dir);
-        c.api.set_account(Some(session));
+        c.api.sign_in(session);
         Ok(true)
     })();
     to_c_json(res)
@@ -532,8 +525,7 @@ pub extern "C" fn ytm_is_signed_in() -> bool {
 pub extern "C" fn ytm_sign_out() -> *mut c_char {
     let res: anyhow::Result<bool> = (|| {
         let c = core()?;
-        webmusic::Session::remove(&c.data_dir);
-        c.api.set_account(None);
+        c.api.sign_out();
         Ok(true)
     })();
     to_c_json(res)

@@ -29,7 +29,7 @@ pub struct PlaylistSort {
     pub actions: Value,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ArtistReleaseSource {
     pub browse_id: String,
     pub params: String,
@@ -43,6 +43,7 @@ pub enum ArtistReleaseLoad {
     Ready(ArtistReleaseSource),
     Loading(ArtistReleaseSource),
     Failed(ArtistReleaseSource),
+    Exhausted,
 }
 
 pub struct ArtistReleaseShelf {
