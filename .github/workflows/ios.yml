@@ -14,7 +14,7 @@ jobs:
       - name: Setup Rust for iOS
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-ios
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
 
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
@@ -30,8 +30,18 @@ jobs:
           swiftc -o "$d/logic" "$d/PlayerLogic.swift" "$d/main.swift"
           "$d/logic"
 
-      - name: Test Rust core (host)
-        run: cargo test --manifest-path ios/ytm-ios/Cargo.toml --tests -- --test-threads=1 --nocapture
+      - name: Boot an iOS simulator
+        run: |
+          udid=$(xcrun simctl list devices available -j | python3 -c "import json,sys; d=json.load(sys.stdin)['devices']; print(next(x['udid'] for k in sorted(d) if 'iOS' in k for x in d[k] if 'iPhone' in x['name']))")
+          echo "simulator $udid"
+          xcrun simctl boot "$udid"
+          xcrun simctl bootstatus "$udid" -b
+          chmod +x ios/sim-runner.sh
+
+      - name: Test Rust core on the iOS simulator
+        env:
+          CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUNNER: ${{ github.workspace }}/ios/sim-runner.sh
+        run: cargo test --manifest-path ios/ytm-ios/Cargo.toml --target aarch64-apple-ios-sim --tests -- --test-threads=1 --nocapture
 
       - name: Build ytm-ios staticlib
         run: cargo build --manifest-path ios/ytm-ios/Cargo.toml --release --target aarch64-apple-ios
