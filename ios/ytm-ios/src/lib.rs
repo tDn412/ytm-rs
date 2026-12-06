@@ -324,11 +324,13 @@ pub extern "C" fn ytm_collection(browse_id: *const c_char) -> *mut c_char {
 async fn resolve_aac_stream(c: &Core, video_id: &str) -> anyhow::Result<(innertube::Stream, String)> {
     let http = proxy::http();
     if let Some(session) = c.api.account() {
-        if let Ok(s) = session.audio_stream(http, &c.solver, video_id, innertube::Want::Aac).await {
+        if let Ok(webmusic::Audio::YouTube(s)) =
+            session.audio_stream(http, &c.solver, video_id, innertube::Want::Aac).await
+        {
             return Ok((s, webmusic::UA.to_owned()));
         }
     }
-    let vd = c.api.visitor_data().await.unwrap_or_default();
+    let vd = c.api.visitor_data(false).await.unwrap_or_default();
     match innertube::audio_stream(http, video_id, &vd, innertube::Want::Aac).await {
         Ok(s) => Ok((s, innertube::UA.to_owned())),
         Err(_) => {
@@ -392,15 +394,20 @@ pub extern "C" fn ytm_download_song(track_json: *const c_char) -> *mut c_char {
         };
 
         let artist = track.artist_line();
-        let album = track.album.as_ref().map(|a| a.name.as_str()).unwrap_or("");
+        let album = track.album.as_ref().map(|a| a.name.as_str()).filter(|s| !s.is_empty());
+        let main_artist = artist.split(',').next().unwrap_or(&artist).trim();
         let q = lyrics::Query {
             video_id: &track.id,
-            title: &track.title,
+            song: &track.title,
             artist: &artist,
             album,
-            duration_ms: s.duration_ms,
+            duration: (s.duration_ms > 0).then_some((s.duration_ms / 1000) as u32),
+            bare_song: &track.title,
+            main_artist,
         };
-        let lyr = c.rt.block_on(c.lyrics.fetch(&q, ytm::lyrics(&c.api, &track.id))).ok();
+        if let Ok(lyr) = c.rt.block_on(c.lyrics.fetch(&q, ytm::lyrics(&c.api, &track.id))) {
+            downloads::save_lyrics(&track.id, &lyr);
+        }
 
         let saved_path = downloads::save(
             &track,
@@ -408,7 +415,7 @@ pub extern "C" fn ytm_download_song(track_json: *const c_char) -> *mut c_char {
             s.duration_ms,
             s.loudness_db,
             cover,
-            lyr.as_ref(),
+            None,
             None,
         )?;
         Ok(saved_path.to_string_lossy().into_owned())
@@ -474,12 +481,15 @@ pub extern "C" fn ytm_lyrics(
             saved
         } else {
             let c = core()?;
+            let main_artist = artist.split(',').next().unwrap_or(&artist).trim();
             let q = lyrics::Query {
                 video_id: &vid,
-                title: &title,
+                song: &title,
                 artist: &artist,
-                album: &album,
-                duration_ms,
+                album: (!album.is_empty()).then_some(album.as_str()),
+                duration: (duration_ms > 0).then_some((duration_ms / 1000) as u32),
+                bare_song: &title,
+                main_artist,
             };
             c.rt.block_on(c.lyrics.fetch(&q, ytm::lyrics(&c.api, &vid)))?
         };
@@ -492,7 +502,7 @@ pub extern "C" fn ytm_lyrics(
             .lines
             .iter()
             .map(|l| LyricsLineDto {
-                start_ms: l.start.map(|ms| ms.max(0) as u64),
+                start_ms: (l.start >= 0).then_some(l.start as u64),
                 text: l.text.clone(),
             })
             .collect();
