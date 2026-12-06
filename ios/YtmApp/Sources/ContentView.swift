@@ -635,16 +635,32 @@ struct NowPlayingView: View {
 
             if let track = player.currentTrack {
                 if showLyrics, let lyr = player.lyrics, !lyr.lines.isEmpty {
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 12) {
-                            ForEach(lyr.lines) { line in
-                                let active = isLineActive(line, in: lyr)
-                                Text(line.text)
-                                    .font(active ? .title3.bold() : .body)
-                                    .foregroundStyle(active ? .white : .secondary)
+                    let active = activeIndex(in: lyr)
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 14) {
+                                ForEach(Array(lyr.lines.enumerated()), id: \.offset) { i, line in
+                                    Text(line.text)
+                                        .font(i == active ? .title3.bold() : .body)
+                                        .foregroundStyle(i == active ? .white : .secondary)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .contentShape(Rectangle())
+                                        .onTapGesture {
+                                            if lyr.synced, let ms = line.start_ms {
+                                                player.seek(to: Double(ms) / 1000.0)
+                                            }
+                                        }
+                                        .id(i)
+                                }
+                            }
+                            .padding()
+                        }
+                        .onChange(of: active) { _, new in
+                            guard let new else { return }
+                            withAnimation(.easeInOut(duration: 0.35)) {
+                                proxy.scrollTo(new, anchor: .center)
                             }
                         }
-                        .padding()
                     }
                     .frame(maxHeight: 320)
                 } else {
@@ -736,12 +752,16 @@ struct NowPlayingView: View {
         }
     }
 
-    private func isLineActive(_ line: YtmLyricsLine, in lyr: YtmLyrics) -> Bool {
-        guard lyr.synced, let start = line.start_ms else { return false }
-        let nowMs = UInt64(player.currentTime * 1000)
-        guard start <= nowMs else { return false }
-        let nextStart = lyr.lines.first(where: { ($0.start_ms ?? 0) > start })?.start_ms ?? UInt64.max
-        return nowMs < nextStart
+    /// The line being sung: the last one that has started. Nil for lyrics without timing.
+    private func activeIndex(in lyr: YtmLyrics) -> Int? {
+        guard lyr.synced else { return nil }
+        let nowMs = UInt64(max(player.currentTime, 0) * 1000)
+        var found: Int?
+        for (i, line) in lyr.lines.enumerated() {
+            guard let start = line.start_ms else { continue }
+            if start <= nowMs { found = i } else { break }
+        }
+        return found
     }
 
     private func formatTime(_ sec: Double) -> String {
