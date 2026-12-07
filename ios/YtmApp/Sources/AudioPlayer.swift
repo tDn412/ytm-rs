@@ -23,6 +23,8 @@ final class AudioPlayer: ObservableObject {
     /// Streams resolved ahead of time (the next song), so skipping starts at once.
     private var prefetched: [String: (stream: YtmStream, at: Date)] = [:]
 
+    private var loadGeneration = UUID()
+    private var wantsPlayback = false
     private var player: AVPlayer?
     private var timeObserver: Any?
     private var endObserver: NSObjectProtocol?
@@ -96,6 +98,21 @@ final class AudioPlayer: ObservableObject {
     }
 
     private func loadAndPlay(_ track: YtmTrack) {
+        let generation = UUID()
+        loadGeneration = generation
+        wantsPlayback = true
+        player?.pause()
+        if let obs = timeObserver {
+            player?.removeTimeObserver(obs)
+            timeObserver = nil
+        }
+        if let obs = endObserver {
+            NotificationCenter.default.removeObserver(obs)
+            endObserver = nil
+        }
+        player = nil
+        isPlaying = false
+        isLocalPlayback = false
         currentTrack = track
         isLoading = true
         errorMessage = nil
@@ -106,6 +123,7 @@ final class AudioPlayer: ObservableObject {
         Task {
             do {
                 let stream = try await resolve(track.id)
+                guard loadGeneration == generation else { return }
                 guard let url = URL(string: stream.url) else {
                     throw RustError.message("Invalid stream URL")
                 }
@@ -118,6 +136,7 @@ final class AudioPlayer: ObservableObject {
                 fetchLyrics(for: track, durationMs: stream.duration_ms)
                 prefetchNext()
             } catch {
+                guard loadGeneration == generation else { return }
                 isLoading = false
                 isPlaying = false
                 errorMessage = error.localizedDescription
@@ -164,7 +183,7 @@ final class AudioPlayer: ObservableObject {
             forInterval: CMTime(seconds: 0.25, preferredTimescale: 600),
             queue: .main
         ) { [weak self] time in
-            guard let self else { return }
+            guard let self, self.player === av, !self.isLoading else { return }
             self.currentTime = time.seconds.isFinite ? time.seconds : 0
             if let itemDur = av.currentItem?.duration.seconds, itemDur.isFinite && itemDur > 0 {
                 self.duration = itemDur
@@ -180,8 +199,8 @@ final class AudioPlayer: ObservableObject {
             Task { @MainActor in self?.next() }
         }
 
-        av.play()
-        isPlaying = true
+        if wantsPlayback { av.play() }
+        isPlaying = wantsPlayback
         isLoading = false
         updateNowPlayingInfo()
     }
@@ -201,18 +220,23 @@ final class AudioPlayer: ObservableObject {
     }
 
     func pause() {
+        wantsPlayback = false
         player?.pause()
         isPlaying = false
         updateNowPlayingInfo()
     }
 
     func resume() {
+        wantsPlayback = true
+        guard !isLoading, player != nil else { return }
         player?.play()
         isPlaying = true
         updateNowPlayingInfo()
     }
 
     func seek(to seconds: Double) {
+        guard seconds.isFinite, !isLoading, duration > 0 else { return }
+        let seconds = min(max(0, seconds), duration)
         let cm = CMTime(seconds: seconds, preferredTimescale: 600)
         player?.seek(to: cm)
         currentTime = seconds

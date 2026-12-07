@@ -97,9 +97,10 @@ pub async fn ios_producer_audio_stream(http: &reqwest::Client, video_id: &str, v
 }
 
 fn pick_audio(resp: &Value, video_id: &str, want: Want, client_label: &str) -> anyhow::Result<Stream> {
-    // Opus in WebM (251) when it's wanted; AAC-LC in MP4 (140), HE-AAC (139) as fallbacks.
+    // Prefer high-quality AAC (141) when available, with 140/139 fallbacks.
+    // Keep the existing Opus preference for other callers.
     let formats = resp["streamingData"]["adaptiveFormats"].as_array().map(Vec::as_slice).unwrap_or_default();
-    let itags: &[u64] = if want == Want::Aac { &[140, 139] } else { &[251, 140, 139] };
+    let itags: &[u64] = if want == Want::Aac { &[141, 140, 139] } else { &[251, 140, 139] };
     itags
         .iter()
         .find_map(|itag| {
@@ -291,6 +292,24 @@ impl std::error::Error for Refused {}
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn aac_prefers_high_quality_and_falls_back() {
+        let format = |itag| serde_json::json!({
+            "itag": itag, "url": format!("https://example.com/{itag}"),
+            "contentLength": "100", "approxDurationMs": "1000"
+        });
+        for (formats, expected) in [
+            (vec![format(139), format(140), format(141)], "141"),
+            (vec![format(139), format(140)], "140"),
+            (vec![format(139)], "139"),
+        ] {
+            let response = serde_json::json!({"streamingData": {"adaptiveFormats": formats}});
+            let stream = super::pick_audio(&response, "test", super::Want::Aac, "test").unwrap();
+            assert!(stream.url.ends_with(expected));
+            assert!(!stream.opus);
+        }
+    }
+
     use super::*;
 
     #[test]

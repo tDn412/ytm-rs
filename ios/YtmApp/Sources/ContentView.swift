@@ -23,12 +23,13 @@ final class AppState: ObservableObject {
     }
 
     func download(_ track: YtmTrack) {
-        guard !downloadingIds.contains(track.id) else { return }
+        guard !downloadingIds.contains(track.id), !downloadedIds.contains(track.id) else { return }
         downloadingIds.insert(track.id)
         Task {
             defer { self.downloadingIds.remove(track.id) }
             do {
                 _ = try await RustBridge.shared.downloadSong(track)
+                self.downloadedIds.insert(track.id)
                 self.refreshDownloads()
             } catch {
                 AudioPlayer.shared.errorMessage = "Download failed: \(error.localizedDescription)"
@@ -41,8 +42,10 @@ final class AppState: ObservableObject {
     /// Downloads every song in `tracks` that isn't saved yet, three at a time.
     func downloadAll(_ tracks: [YtmTrack]) {
         guard batchProgress == nil else { return }
-        let todo = tracks.filter { !downloadedIds.contains($0.id) && !downloadingIds.contains($0.id) }
+        var seen = Set<String>()
+        let todo = tracks.filter { !downloadedIds.contains($0.id) && !downloadingIds.contains($0.id) && seen.insert($0.id).inserted }
         guard !todo.isEmpty else { return }
+        downloadingIds.formUnion(todo.map(\.id))
         let total = todo.count
         batchProgress = "Downloading 0/\(total)"
         Task {
@@ -59,7 +62,7 @@ final class AppState: ObservableObject {
                 for await (id, ok) in group {
                     downloadingIds.remove(id)
                     done += 1
-                    if !ok { failed += 1 }
+                    if ok { downloadedIds.insert(id) } else { failed += 1 }
                     batchProgress = "Downloading \(done)/\(total)"
                     refreshDownloads()
                     if next < todo.count {
@@ -79,8 +82,12 @@ final class AppState: ObservableObject {
 
     func deleteDownload(videoId: String) {
         Task {
-            try? await RustBridge.shared.deleteDownload(videoId: videoId)
-            self.refreshDownloads()
+            do {
+                try await RustBridge.shared.deleteDownload(videoId: videoId)
+                self.refreshDownloads()
+            } catch {
+                AudioPlayer.shared.errorMessage = "Delete failed: \(error.localizedDescription)"
+            }
         }
     }
 }
@@ -123,6 +130,14 @@ struct ContentView: View {
                 appState.signedIn = true
                 showLogin = false
             })
+        }
+        .alert("Unable to complete action", isPresented: Binding(
+            get: { player.errorMessage != nil },
+            set: { if !$0 { player.errorMessage = nil } }
+        )) {
+            Button("OK", role: .cancel) { player.errorMessage = nil }
+        } message: {
+            Text(player.errorMessage ?? "Please try again.")
         }
         .preferredColorScheme(.dark)
     }
