@@ -7,14 +7,14 @@ on:
 
 jobs:
   build-ios:
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
 
       - name: Setup Rust for iOS
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+          targets: aarch64-apple-ios,x86_64-apple-ios
 
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
@@ -40,22 +40,22 @@ jobs:
 
       - name: Test Rust core on the iOS simulator
         env:
-          CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUNNER: ${{ github.workspace }}/ios/sim-runner.sh
-        run: cargo test --manifest-path ios/ytm-ios/Cargo.toml --target aarch64-apple-ios-sim --test ffi --test hls --test concurrent -- --test-threads=1 --nocapture
+          CARGO_TARGET_X86_64_APPLE_IOS_RUNNER: ${{ github.workspace }}/ios/sim-runner.sh
+        run: cargo test --manifest-path ios/ytm-ios/Cargo.toml --target x86_64-apple-ios --test ffi --test hls --test concurrent -- --test-threads=1 --nocapture
 
       - name: Measure timings
         env:
-          CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUNNER: ${{ github.workspace }}/ios/sim-runner.sh
+          CARGO_TARGET_X86_64_APPLE_IOS_RUNNER: ${{ github.workspace }}/ios/sim-runner.sh
         run: |
-          cargo test --manifest-path ios/ytm-ios/Cargo.toml --target aarch64-apple-ios-sim --test timing -- --nocapture
-          cargo test --manifest-path ios/ytm-ios/Cargo.toml --target aarch64-apple-ios-sim --test timing_signed_in -- --nocapture
+          cargo test --manifest-path ios/ytm-ios/Cargo.toml --target x86_64-apple-ios --test timing -- --nocapture
+          cargo test --manifest-path ios/ytm-ios/Cargo.toml --target x86_64-apple-ios --test timing_signed_in -- --nocapture
 
       - name: Test that sign-in survives a restart (two launches)
         env:
-          CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUNNER: ${{ github.workspace }}/ios/sim-runner.sh
+          CARGO_TARGET_X86_64_APPLE_IOS_RUNNER: ${{ github.workspace }}/ios/sim-runner.sh
         run: |
-          cargo test --manifest-path ios/ytm-ios/Cargo.toml --target aarch64-apple-ios-sim --test persist_save -- --nocapture
-          cargo test --manifest-path ios/ytm-ios/Cargo.toml --target aarch64-apple-ios-sim --test persist_load -- --nocapture
+          cargo test --manifest-path ios/ytm-ios/Cargo.toml --target x86_64-apple-ios --test persist_save -- --nocapture
+          cargo test --manifest-path ios/ytm-ios/Cargo.toml --target x86_64-apple-ios --test persist_load -- --nocapture
 
       - name: Build ytm-ios staticlib
         run: cargo build --manifest-path ios/ytm-ios/Cargo.toml --release --target aarch64-apple-ios
