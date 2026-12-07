@@ -20,6 +20,8 @@ final class AudioPlayer: ObservableObject {
     @Published var isShuffling: Bool = false
     /// The queue in its original order, to go back to when shuffle is switched off.
     private var orderedQueue: [YtmTrack] = []
+    /// Streams resolved ahead of time (the next song), so skipping starts at once.
+    private var prefetched: [String: (stream: YtmStream, at: Date)] = [:]
 
     private var player: AVPlayer?
     private var timeObserver: Any?
@@ -90,6 +92,7 @@ final class AudioPlayer: ObservableObject {
             queue = orderedQueue
             currentIndex = queue.firstIndex(where: { $0.id == current.id }) ?? 0
         }
+        prefetchNext()
     }
 
     private func loadAndPlay(_ track: YtmTrack) {
@@ -102,7 +105,7 @@ final class AudioPlayer: ObservableObject {
 
         Task {
             do {
-                let stream = try await RustBridge.shared.resolveStream(videoId: track.id)
+                let stream = try await resolve(track.id)
                 guard let url = URL(string: stream.url) else {
                     throw RustError.message("Invalid stream URL")
                 }
@@ -110,12 +113,35 @@ final class AudioPlayer: ObservableObject {
                 if stream.duration_ms > 0 {
                     duration = Double(stream.duration_ms) / 1000.0
                 }
+                guard currentTrack?.id == track.id else { return }
                 startAVPlayer(url: url, track: track)
                 fetchLyrics(for: track, durationMs: stream.duration_ms)
+                prefetchNext()
             } catch {
                 isLoading = false
                 isPlaying = false
                 errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    /// A prefetched stream when there's a fresh one (stream URLs last hours; 30 min is
+    /// well inside that), else resolved now.
+    private func resolve(_ id: String) async throws -> YtmStream {
+        if let p = prefetched.removeValue(forKey: id), Date().timeIntervalSince(p.at) < 30 * 60 {
+            return p.stream
+        }
+        return try await RustBridge.shared.resolveStream(videoId: id)
+    }
+
+    /// Resolves the song after this one in the background.
+    private func prefetchNext() {
+        guard let n = PlayerLogic.nextIndex(after: currentIndex, count: queue.count) else { return }
+        let id = queue[n].id
+        guard prefetched[id] == nil else { return }
+        Task {
+            if let s = try? await RustBridge.shared.resolveStream(videoId: id), !s.is_local {
+                prefetched[id] = (s, Date())
             }
         }
     }

@@ -353,6 +353,24 @@ fn dlog(msg: &str) {
     }
 }
 
+/// Whether the signed-in account has Premium, asked once a sign-in rather than for
+/// every song (it cost 150-250 ms each). Cleared when the account changes.
+static PREMIUM: std::sync::Mutex<Option<bool>> = std::sync::Mutex::new(None);
+
+async fn is_premium(session: &webmusic::Session, http: &reqwest::Client) -> bool {
+    if let Some(p) = *PREMIUM.lock().unwrap() {
+        return p;
+    }
+    match session.is_premium(http).await {
+        Ok(p) => {
+            *PREMIUM.lock().unwrap() = Some(p);
+            p
+        }
+        // Not kept: asked again next song.
+        Err(_) => false,
+    }
+}
+
 /// Milliseconds since `t`, for the timings in `ytm.log`.
 fn ms(t: std::time::Instant) -> u128 {
     t.elapsed().as_millis()
@@ -387,7 +405,7 @@ async fn resolve_aac_stream(c: &Core, video_id: &str) -> anyhow::Result<(innertu
     // so only Premium accounts take that path; everyone else uses visionOS below.
     if let Some(session) = c.api.account() {
         let t = std::time::Instant::now();
-        let premium = session.is_premium(&http).await.unwrap_or(false);
+        let premium = is_premium(&session, &http).await;
         dlog(&format!("{video_id}: timing premium check {} ms ({premium})", ms(t)));
         if premium {
             match session.audio_stream(&http, &c.solver, video_id, innertube::Want::Aac).await {
@@ -474,25 +492,6 @@ pub extern "C" fn ytm_download_song(track_json: *const c_char) -> *mut c_char {
             dlog(&format!("{}: download blocked, file cut off at 1 MiB", track.id));
             anyhow::bail!("YouTube cuts this network's file downloads off at 1 MiB; playing works, saving doesn't yet");
         }
-        let shared = stream::Shared::new(s.size, s.duration_ms, s.loudness_db, false, false);
-        let t = std::time::Instant::now();
-        c.rt.block_on(stream::download(http.clone(), stream::Media::File(s.url), ua, shared.clone(), None));
-        dlog(&format!("{}: timing audio {} ms for {} bytes", track.id, ms(t), s.size));
-        if let Some(err) = shared.error() {
-            anyhow::bail!("download failed: {err}");
-        }
-        let audio = shared.bytes().ok_or_else(|| anyhow::anyhow!("incomplete download"))?;
-
-        let t = std::time::Instant::now();
-        let cover = if let Some(url) = model::pick(&track.thumbs, 500) {
-            c.rt.block_on(async {
-                http.get(url).send().await.ok()?.bytes().await.ok().map(|b| b.to_vec())
-            })
-        } else {
-            None
-        };
-
-        dlog(&format!("{}: timing cover {} ms", track.id, ms(t)));
         let artist = track.artist_line();
         let album = track.album.as_ref().map(|a| a.name.as_str()).filter(|s| !s.is_empty());
         let main_artist = artist.split(',').next().unwrap_or(&artist).trim();
@@ -505,11 +504,27 @@ pub extern "C" fn ytm_download_song(track_json: *const c_char) -> *mut c_char {
             bare_song: &track.title,
             main_artist,
         };
+        let shared = stream::Shared::new(s.size, s.duration_ms, s.loudness_db, false, false);
         let t = std::time::Instant::now();
-        if let Ok(lyr) = c.rt.block_on(c.lyrics.fetch(&q, ytm::lyrics(&c.api, &track.id))) {
+        // The audio, the cover and the lyrics at the same time: one after another they
+        // took the sum of the three.
+        let ((), cover, lyr) = c.rt.block_on(async {
+            let audio = stream::download(http.clone(), stream::Media::File(s.url.clone()), ua.clone(), shared.clone(), None);
+            let cover = async {
+                let url = model::pick(&track.thumbs, 500)?;
+                http.get(url).send().await.ok()?.bytes().await.ok().map(|b| b.to_vec())
+            };
+            let lyr = c.lyrics.fetch(&q, ytm::lyrics(&c.api, &track.id));
+            tokio::join!(audio, cover, lyr)
+        });
+        dlog(&format!("{}: timing audio+cover+lyrics {} ms for {} bytes", track.id, ms(t), s.size));
+        if let Some(err) = shared.error() {
+            anyhow::bail!("download failed: {err}");
+        }
+        let audio = shared.bytes().ok_or_else(|| anyhow::anyhow!("incomplete download"))?;
+        if let Ok(lyr) = lyr {
             downloads::save_lyrics(&track.id, &lyr);
         }
-        dlog(&format!("{}: timing lyrics {} ms", track.id, ms(t)));
 
         let saved_path = downloads::save(
             &track,
@@ -623,6 +638,7 @@ pub extern "C" fn ytm_set_cookies(cookie_header: *const c_char) -> *mut c_char {
         let c = core()?;
         let session = webmusic::Session::new(cookie, 0, None);
         c.api.sign_in(session);
+        *PREMIUM.lock().unwrap() = None;
         Ok(true)
     })();
     to_c_json(res)
@@ -638,6 +654,7 @@ pub extern "C" fn ytm_sign_out() -> *mut c_char {
     let res: anyhow::Result<bool> = (|| {
         let c = core()?;
         c.api.sign_out();
+        *PREMIUM.lock().unwrap() = None;
         Ok(true)
     })();
     to_c_json(res)

@@ -41,7 +41,7 @@ jobs:
       - name: Test Rust core on the iOS simulator
         env:
           CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUNNER: ${{ github.workspace }}/ios/sim-runner.sh
-        run: cargo test --manifest-path ios/ytm-ios/Cargo.toml --target aarch64-apple-ios-sim --test ffi --test hls -- --test-threads=1 --nocapture
+        run: cargo test --manifest-path ios/ytm-ios/Cargo.toml --target aarch64-apple-ios-sim --test ffi --test hls --test concurrent -- --test-threads=1 --nocapture
 
       - name: Measure timings
         env:

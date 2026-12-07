@@ -38,27 +38,41 @@ final class AppState: ObservableObject {
 
     @Published var batchProgress: String?
 
-    /// Downloads every song in `tracks` that isn't saved yet, one after another.
+    /// Downloads every song in `tracks` that isn't saved yet, three at a time.
     func downloadAll(_ tracks: [YtmTrack]) {
         guard batchProgress == nil else { return }
-        let todo = tracks.filter { !downloadedIds.contains($0.id) }
+        let todo = tracks.filter { !downloadedIds.contains($0.id) && !downloadingIds.contains($0.id) }
         guard !todo.isEmpty else { return }
+        let total = todo.count
+        batchProgress = "Downloading 0/\(total)"
         Task {
+            var done = 0
             var failed = 0
-            for (i, track) in todo.enumerated() {
-                batchProgress = "Downloading \(i + 1)/\(todo.count)"
-                downloadingIds.insert(track.id)
-                do {
-                    _ = try await RustBridge.shared.downloadSong(track)
-                    refreshDownloads()
-                } catch {
-                    failed += 1
+            await withTaskGroup(of: (String, Bool).self) { group in
+                var next = 0
+                while next < min(3, todo.count) {
+                    let track = todo[next]
+                    next += 1
+                    downloadingIds.insert(track.id)
+                    group.addTask { (track.id, (try? await RustBridge.shared.downloadSong(track)) != nil) }
                 }
-                downloadingIds.remove(track.id)
+                for await (id, ok) in group {
+                    downloadingIds.remove(id)
+                    done += 1
+                    if !ok { failed += 1 }
+                    batchProgress = "Downloading \(done)/\(total)"
+                    refreshDownloads()
+                    if next < todo.count {
+                        let track = todo[next]
+                        next += 1
+                        downloadingIds.insert(track.id)
+                        group.addTask { (track.id, (try? await RustBridge.shared.downloadSong(track)) != nil) }
+                    }
+                }
             }
             batchProgress = nil
             if failed > 0 {
-                AudioPlayer.shared.errorMessage = "\(failed) of \(todo.count) downloads failed"
+                AudioPlayer.shared.errorMessage = "\(failed) of \(total) downloads failed"
             }
         }
     }
