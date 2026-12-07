@@ -24,3 +24,17 @@ fn cut_off_network_gets_a_playable_hls_playlist() {
     assert_eq!(dl["ok"], false);
     assert!(dl["error"].as_str().unwrap().contains("1 MiB"), "{dl}");
 }
+
+#[test]
+fn recovery_stream_is_a_playable_audio_playlist() {
+    init();
+    let v = take(ytm_ios::ytm_resolve_recovery_stream(c("dQw4w9WgXcQ").as_ptr()));
+    let d = data(&v);
+    assert_eq!(d["is_local"], false);
+    assert!(d["duration_ms"].as_u64().unwrap() > 60_000);
+    let http = http_client();
+    let playlist = http.get(d["url"].as_str().unwrap()).send().unwrap().error_for_status().unwrap().text().unwrap();
+    assert!(playlist.starts_with("#EXTM3U"));
+    let segment = playlist.lines().find(|line| !line.is_empty() && !line.starts_with('#')).unwrap();
+    assert!(http.get(segment).send().unwrap().status().is_success());
+}

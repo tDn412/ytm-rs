@@ -477,6 +477,31 @@ pub extern "C" fn ytm_resolve_stream(video_id: *const c_char) -> *mut c_char {
     to_c_json(res)
 }
 
+/// Lower-bandwidth audio is opt-in after normal playback recovery fails.
+#[unsafe(no_mangle)]
+pub extern "C" fn ytm_resolve_recovery_stream(video_id: *const c_char) -> *mut c_char {
+    let vid = c_str(video_id).unwrap_or_default();
+    if downloads::path(&vid).is_some() {
+        return ytm_resolve_stream(video_id);
+    }
+    let res: anyhow::Result<StreamDto> = (|| {
+        let c = core()?;
+        let http = proxy::http();
+        let vd = c.rt.block_on(c.api.visitor_data(false)).unwrap_or_default();
+        let h = c.rt.block_on(innertube::hls_audio_recovery(&http, &vid, &vd))?;
+        Ok(StreamDto { url: h.playlist_url, is_local: false, duration_ms: h.duration_ms, loudness_db: h.loudness_db })
+    })();
+    // Some tracks/accounts only work through the normal client fallbacks.
+    // A missing recovery rendition must not make them unplayable.
+    match res {
+        Ok(stream) => to_c_json(Ok(stream)),
+        Err(e) => {
+            dlog(&format!("{vid}: recovery HLS unavailable: {e:#}; retrying normal source"));
+            ytm_resolve_stream(video_id)
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn ytm_download_song(track_json: *const c_char) -> *mut c_char {
     let raw = c_str(track_json).unwrap_or_default();

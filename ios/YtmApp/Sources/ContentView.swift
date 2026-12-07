@@ -607,24 +607,22 @@ struct MiniPlayerBar: View {
                     if player.isLocalPlayback {
                         Image(systemName: "arrow.down.circle.fill").font(.caption2).foregroundStyle(.green)
                     }
-                    Text(track.artistLine).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    Text(player.playbackStatus ?? track.artistLine).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
             }
 
             Spacer()
 
-            if player.isLoading {
-                ProgressView()
-            } else {
-                Button {
-                    player.togglePlayPause()
-                } label: {
-                    Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                        .font(.title3)
-                        .padding(6)
-                }
-                .buttonStyle(.plain)
+            if player.isLoading { ProgressView().controlSize(.small) }
+            Button {
+                player.togglePlayPause()
+            } label: {
+                Image(systemName: player.playRequested ? "pause.fill" : "play.fill")
+                    .font(.title3)
+                    .frame(width: 44, height: 44)
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel(player.playRequested ? "Pause" : "Play")
 
             Button {
                 player.previous()
@@ -654,6 +652,8 @@ struct NowPlayingView: View {
     @EnvironmentObject var appState: AppState
     @ObservedObject var player = AudioPlayer.shared
     @State private var showLyrics = false
+    @State private var isScrubbing = false
+    @State private var scrubTime: Double = 0
 
     var body: some View {
         VStack(spacing: 18) {
@@ -713,18 +713,44 @@ struct NowPlayingView: View {
                     Text(err).font(.caption).foregroundStyle(.red).padding(.horizontal)
                 }
 
+                if let status = player.playbackStatus {
+                    HStack(spacing: 8) {
+                        if player.isLoading { ProgressView().controlSize(.small) }
+                        Text(status).font(.caption).foregroundStyle(.secondary)
+                    }
+                    .accessibilityElement(children: .combine)
+                }
+
                 VStack(spacing: 4) {
                     Slider(
                         value: Binding(
-                            get: { player.currentTime },
-                            set: { player.seek(to: $0) }
+                            get: { min(max(isScrubbing ? scrubTime : player.currentTime, 0), max(player.duration, 1)) },
+                            set: { scrubTime = $0 }
                         ),
-                        in: 0...max(player.duration, 1)
+                        in: 0...max(player.duration, 1),
+                        onEditingChanged: { editing in
+                            if editing { scrubTime = player.currentTime }
+                            isScrubbing = editing
+                            if !editing { player.seek(to: scrubTime) }
+                        }
                     )
                     .tint(.red)
+                    .disabled(player.isLoading || player.duration <= 0)
+                    .accessibilityLabel("Playback position")
+                    .accessibilityAdjustableAction { direction in
+                        switch direction {
+                        case .increment: player.seek(to: player.currentTime + 10)
+                        case .decrement: player.seek(to: player.currentTime - 10)
+                        @unknown default: break
+                        }
+                    }
+                    .onChange(of: player.currentTrack?.id) { _, _ in
+                        isScrubbing = false
+                        scrubTime = 0
+                    }
 
                     HStack {
-                        Text(formatTime(player.currentTime)).font(.caption2).foregroundStyle(.secondary)
+                        Text(formatTime(isScrubbing ? scrubTime : player.currentTime)).font(.caption2).foregroundStyle(.secondary)
                         Spacer()
                         Text(formatTime(player.duration)).font(.caption2).foregroundStyle(.secondary)
                     }
@@ -736,7 +762,7 @@ struct NowPlayingView: View {
                         Image(systemName: "backward.fill").font(.title)
                     }
                     Button { player.togglePlayPause() } label: {
-                        Image(systemName: player.isPlaying ? "pause.circle.fill" : "play.circle.fill")
+                        Image(systemName: player.playRequested ? "pause.circle.fill" : "play.circle.fill")
                             .font(.system(size: 62))
                     }
                     Button { player.next() } label: {
@@ -745,7 +771,16 @@ struct NowPlayingView: View {
                 }
                 .foregroundStyle(.primary)
 
-                HStack(spacing: 32) {
+                HStack(spacing: 24) {
+                    Button {
+                        player.cycleRepeatMode()
+                    } label: {
+                        Image(systemName: player.repeatMode == .one ? "repeat.1" : "repeat")
+                            .frame(width: 44, height: 44)
+                    }
+                    .tint(player.repeatMode == .off ? .secondary : .red)
+                    .accessibilityLabel(player.repeatMode == .off ? "Repeat off" : (player.repeatMode == .one ? "Repeat one" : "Repeat all"))
+
                     Button {
                         player.toggleShuffle()
                     } label: {
@@ -774,6 +809,7 @@ struct NowPlayingView: View {
                     }
                 }
                 .font(.subheadline)
+                .labelStyle(.iconOnly)
                 .padding(.top, 8)
             }
 

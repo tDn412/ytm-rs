@@ -176,6 +176,13 @@ final class RustBridge {
         }.value
     }
 
+    func resolveRecoveryStream(videoId: String) async throws -> YtmStream {
+        try ensureInit()
+        return try await Task.detached(priority: .userInitiated) {
+            try self.call { ytm_resolve_recovery_stream(videoId) }
+        }.value
+    }
+
     func downloadSong(_ track: YtmTrack) async throws -> String {
         try ensureInit()
         let data = try JSONEncoder().encode(track)

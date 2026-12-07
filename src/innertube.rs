@@ -131,6 +131,15 @@ pub struct HlsStream {
 /// HLS audio: itag 234, the AAC-LC of itag 140. (233, HE-AAC, needs SBR, which
 /// Symphonia's decoder doesn't do.)
 pub async fn hls_audio(http: &reqwest::Client, video_id: &str, visitor_data: &str) -> anyhow::Result<HlsStream> {
+    hls_audio_with_preference(http, video_id, visitor_data, false).await
+}
+
+/// iOS AVPlayer also decodes HE-AAC (233); prefer it only during network recovery.
+pub async fn hls_audio_recovery(http: &reqwest::Client, video_id: &str, visitor_data: &str) -> anyhow::Result<HlsStream> {
+    hls_audio_with_preference(http, video_id, visitor_data, true).await
+}
+
+async fn hls_audio_with_preference(http: &reqwest::Client, video_id: &str, visitor_data: &str, recovery: bool) -> anyhow::Result<HlsStream> {
     let resp = player(http, video_id, visitor_data).await?;
     let master_url = resp["streamingData"]["hlsManifestUrl"].as_str().ok_or_else(|| anyhow::anyhow!("no HLS manifest in visionOS player response"))?;
     let get = |url: String| async move {
@@ -138,13 +147,15 @@ pub async fn hls_audio(http: &reqwest::Client, video_id: &str, visitor_data: &st
         anyhow::Ok(r.text().await?)
     };
     let master = get(master_url.to_owned()).await?;
-    let media_url = hls_audio_playlist(&master, "234").ok_or_else(|| anyhow::anyhow!("no AAC audio (234) in the HLS manifest"))?;
+    let low = recovery.then(|| hls_audio_playlist(&master, "233")).flatten();
+    let itag = if low.is_some() { 139 } else { 140 };
+    let media_url = low.or_else(|| hls_audio_playlist(&master, "234")).ok_or_else(|| anyhow::anyhow!("no AAC audio (234) in the HLS manifest"))?;
     let (segments, listed) = hls_segments(&get(media_url.clone()).await?);
     anyhow::ensure!(!segments.is_empty(), "empty HLS audio playlist");
     let formats = resp["streamingData"]["adaptiveFormats"].as_array().map(Vec::as_slice).unwrap_or_default();
-    let aac = formats.iter().find(|f| f["itag"] == 140);
+    let aac = formats.iter().find(|f| f["itag"] == itag);
     let duration_ms = aac.and_then(|f| f["approxDurationMs"].as_str()?.parse().ok()).unwrap_or((listed * 1000.0) as u64);
-    log::info!("visionOS: {video_id} HLS itag 234 ({} segments)", segments.len());
+    log::info!("visionOS: {video_id} HLS AAC source itag {itag} ({} segments)", segments.len());
     Ok(HlsStream { segments, duration_ms, loudness_db: loudness(&resp, aac.unwrap_or(&Value::Null)), playlist_url: media_url })
 }
 

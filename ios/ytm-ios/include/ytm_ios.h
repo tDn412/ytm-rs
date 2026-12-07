@@ -16,6 +16,7 @@ char *ytm_search(const char *query);
 char *ytm_library(void);
 char *ytm_collection(const char *browse_id);
 char *ytm_resolve_stream(const char *video_id);
+char *ytm_resolve_recovery_stream(const char *video_id);
 char *ytm_download_song(const char *track_json);
 char *ytm_list_downloads(void);
 char *ytm_delete_download(const char *video_id);
