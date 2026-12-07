@@ -353,6 +353,11 @@ fn dlog(msg: &str) {
     }
 }
 
+/// Milliseconds since `t`, for the timings in `ytm.log`.
+fn ms(t: std::time::Instant) -> u128 {
+    t.elapsed().as_millis()
+}
+
 /// Whether googlevideo refuses this file past its first MiB (a YouTube experiment on
 /// some networks): the file then can't be played or saved whole, but HLS can.
 pub async fn cut_off(http: &reqwest::Client, url: &str, ua: &str, size: u64) -> bool {
@@ -381,7 +386,10 @@ async fn resolve_aac_stream(c: &Core, video_id: &str) -> anyhow::Result<(innertu
     // Like desktop: the web player's streams need a PO token (403 / cut off at 1 MiB),
     // so only Premium accounts take that path; everyone else uses visionOS below.
     if let Some(session) = c.api.account() {
-        if session.is_premium(&http).await.unwrap_or(false) {
+        let t = std::time::Instant::now();
+        let premium = session.is_premium(&http).await.unwrap_or(false);
+        dlog(&format!("{video_id}: timing premium check {} ms ({premium})", ms(t)));
+        if premium {
             match session.audio_stream(&http, &c.solver, video_id, innertube::Want::Aac).await {
                 Ok(webmusic::Audio::YouTube(s)) => {
                     dlog(&format!("{video_id}: web music (Premium)"));
@@ -392,10 +400,13 @@ async fn resolve_aac_stream(c: &Core, video_id: &str) -> anyhow::Result<(innertu
             }
         }
     }
+    let t = std::time::Instant::now();
     let vd = c.api.visitor_data(false).await.unwrap_or_default();
+    dlog(&format!("{video_id}: timing visitor data {} ms", ms(t)));
+    let t = std::time::Instant::now();
     match innertube::audio_stream(&http, video_id, &vd, innertube::Want::Aac).await {
         Ok(s) => {
-            dlog(&format!("{video_id}: visionOS file, {} bytes", s.size));
+            dlog(&format!("{video_id}: visionOS file, {} bytes; timing player {} ms", s.size, ms(t)));
             Ok((s, innertube::UA.to_owned()))
         }
         Err(e) => {
@@ -427,7 +438,10 @@ pub extern "C" fn ytm_resolve_stream(video_id: *const c_char) -> *mut c_char {
         let c = core()?;
         let (s, ua) = c.rt.block_on(resolve_aac_stream(c, &vid))?;
         let http = proxy::http();
-        if c.rt.block_on(cut_off(&http, &s.url, &ua, s.size)) {
+        let t = std::time::Instant::now();
+        let cut = c.rt.block_on(cut_off(&http, &s.url, &ua, s.size));
+        dlog(&format!("{vid}: timing cut-off probe {} ms", ms(t)));
+        if cut {
             // AVPlayer plays the HLS audio playlist as it is.
             let vd = c.rt.block_on(c.api.visitor_data(false)).unwrap_or_default();
             let h = c.rt.block_on(innertube::hls_audio(&http, &vid, &vd))
@@ -461,12 +475,15 @@ pub extern "C" fn ytm_download_song(track_json: *const c_char) -> *mut c_char {
             anyhow::bail!("YouTube cuts this network's file downloads off at 1 MiB; playing works, saving doesn't yet");
         }
         let shared = stream::Shared::new(s.size, s.duration_ms, s.loudness_db, false, false);
+        let t = std::time::Instant::now();
         c.rt.block_on(stream::download(http.clone(), stream::Media::File(s.url), ua, shared.clone(), None));
+        dlog(&format!("{}: timing audio {} ms for {} bytes", track.id, ms(t), s.size));
         if let Some(err) = shared.error() {
             anyhow::bail!("download failed: {err}");
         }
         let audio = shared.bytes().ok_or_else(|| anyhow::anyhow!("incomplete download"))?;
 
+        let t = std::time::Instant::now();
         let cover = if let Some(url) = model::pick(&track.thumbs, 500) {
             c.rt.block_on(async {
                 http.get(url).send().await.ok()?.bytes().await.ok().map(|b| b.to_vec())
@@ -475,6 +492,7 @@ pub extern "C" fn ytm_download_song(track_json: *const c_char) -> *mut c_char {
             None
         };
 
+        dlog(&format!("{}: timing cover {} ms", track.id, ms(t)));
         let artist = track.artist_line();
         let album = track.album.as_ref().map(|a| a.name.as_str()).filter(|s| !s.is_empty());
         let main_artist = artist.split(',').next().unwrap_or(&artist).trim();
@@ -487,9 +505,11 @@ pub extern "C" fn ytm_download_song(track_json: *const c_char) -> *mut c_char {
             bare_song: &track.title,
             main_artist,
         };
+        let t = std::time::Instant::now();
         if let Ok(lyr) = c.rt.block_on(c.lyrics.fetch(&q, ytm::lyrics(&c.api, &track.id))) {
             downloads::save_lyrics(&track.id, &lyr);
         }
+        dlog(&format!("{}: timing lyrics {} ms", track.id, ms(t)));
 
         let saved_path = downloads::save(
             &track,

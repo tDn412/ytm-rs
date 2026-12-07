@@ -57,3 +57,23 @@ pub fn init_persistent() {
         assert_eq!(r["ok"], true, "init: {r}");
     });
 }
+
+/// The data directory `init` made for this process.
+pub fn data_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("ytm-ios-test-{}", std::process::id())).join("data")
+}
+
+/// Runs `f` and prints how long it took.
+pub fn time<T>(label: &str, f: impl FnOnce() -> T) -> T {
+    let t = std::time::Instant::now();
+    let r = f();
+    println!("TIMING {label}: {} ms", t.elapsed().as_millis());
+    r
+}
+
+pub fn print_log() {
+    let log = std::fs::read_to_string(data_dir().join("ytm.log")).unwrap_or_default();
+    for line in log.lines().filter(|l| l.contains("timing")) {
+        println!("LOG {line}");
+    }
+}
