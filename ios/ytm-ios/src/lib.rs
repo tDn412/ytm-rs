@@ -221,6 +221,60 @@ pub extern "C" fn ytm_free_string(ptr: *mut c_char) {
     }
 }
 
+/// Where a downloaded file is now, when the index has it under another app container.
+/// iOS moves an app's container (a new UUID in its path) when the app is reinstalled or
+/// updated: the files come along, but the absolute paths in `downloads.json` point at the
+/// old one. The part after the downloads folder is the same, so it's looked for under
+/// the new folder.
+pub fn relocated(old: &std::path::Path, folder: &std::path::Path) -> Option<PathBuf> {
+    let name = folder.file_name()?;
+    let parts: Vec<_> = old.components().collect();
+    // The last place the downloads folder's name appears: what follows it is the file's
+    // place inside that folder.
+    if let Some(i) = parts.iter().rposition(|c| c.as_os_str() == name) {
+        let rel: PathBuf = parts[i + 1..].iter().collect();
+        let p = folder.join(rel);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let p = folder.join(old.file_name()?);
+    p.is_file().then_some(p)
+}
+
+/// Points the downloads index at the files in this container, before it is loaded.
+/// Returns how many entries were moved.
+pub fn relocate_downloads(data_dir: &std::path::Path, folder: &std::path::Path) -> usize {
+    let file = data_dir.join("downloads.json");
+    let Ok(bytes) = std::fs::read(&file) else { return 0 };
+    let Ok(mut index) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return 0 };
+    let Some(entries) = index.as_object_mut() else { return 0 };
+    let mut moved = 0;
+    for entry in entries.values_mut() {
+        let Some(old) = entry["path"].as_str().map(PathBuf::from) else { continue };
+        if old.is_file() {
+            continue;
+        }
+        if let Some(new) = relocated(&old, folder) {
+            entry["path"] = serde_json::Value::String(new.to_string_lossy().into_owned());
+            moved += 1;
+        }
+    }
+    if moved > 0 {
+        // Whole or not at all, as `downloads` writes it.
+        let tmp = file.with_extension("json.tmp");
+        let ok = serde_json::to_vec(&index).ok().is_some_and(|json| std::fs::write(&tmp, json).and_then(|_| std::fs::rename(&tmp, &file)).is_ok());
+        if !ok {
+            return 0;
+        }
+        let _ = std::fs::OpenOptions::new().create(true).append(true).open(data_dir.join("ytm.log")).and_then(|mut f| {
+            use std::io::Write;
+            writeln!(f, "downloads: {moved} files found again after the app moved")
+        });
+    }
+    moved
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn ytm_init(data_dir: *const c_char, downloads_dir: *const c_char) -> *mut c_char {
     let res: anyhow::Result<bool> = (|| {
@@ -235,6 +289,7 @@ pub extern "C" fn ytm_init(data_dir: *const c_char, downloads_dir: *const c_char
         std::fs::create_dir_all(&dl_path)?;
 
         proxy::init(&data_path);
+        relocate_downloads(&data_path, &dl_path);
         downloads::init(
             &data_path,
             dl_path.to_string_lossy().as_ref(),
